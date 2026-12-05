@@ -19,6 +19,8 @@ pub struct Preset {
     pub license: &'static str,
     /// Edits a reference image (`-r`); other models redraw it as img2img (`-i`).
     pub edit: bool,
+    /// Makes video clips (Wan); never the active image model.
+    pub video: bool,
     pub prompt_hint: &'static str,
     /// How Claude should write prompts for this model ("Perbaiki prompt").
     pub prompt_guide: &'static str,
@@ -63,6 +65,7 @@ pub const PRESETS: &[Preset] = &[
         tags: &["Foto"],
         license: "Apache 2.0",
         edit: false,
+        video: false,
         prompt_hint: "Contoh: a cozy wooden cabin in snowy mountains at dusk, warm window light, cinematic photo",
         prompt_guide: "It is photorealistic and understands natural English sentences. Write 40-90 words: the main \
             subject first with concrete details (appearance, clothing, pose, expression), then the setting, lighting \
@@ -97,6 +100,7 @@ pub const PRESETS: &[Preset] = &[
         tags: &["Serba bisa", "Teks", "Cepat", "Edit gambar"],
         license: "Apache 2.0",
         edit: true,
+        video: false,
         prompt_hint: "Contoh: a neon sign that reads OPEN LATE on a rainy street at night, reflections, photo",
         prompt_guide: "It follows natural English closely and can render text. Write 40-90 words: the main subject \
             first with concrete details, then the setting, lighting, composition and camera, style and mood. If the \
@@ -126,6 +130,7 @@ pub const PRESETS: &[Preset] = &[
         tags: &["Serba bisa", "Teks", "Edit gambar", "Terbaru"],
         license: "FLUX Kommunity",
         edit: true,
+        video: false,
         prompt_hint: "Contoh: a ceramic mug with the words GOOD MORNING on a sunny kitchen table, product photo",
         prompt_guide: "It follows natural English closely and renders text well. Write 40-90 words: the main subject \
             first with concrete details, then the setting, lighting, composition and camera, style and mood. If the \
@@ -159,6 +164,7 @@ pub const PRESETS: &[Preset] = &[
         tags: &["Foto", "Cepat"],
         license: "OpenRAIL++",
         edit: false,
+        video: false,
         prompt_hint: "Contoh: RAW photo, portrait of an old fisherman, weathered face, golden hour, 85mm, film grain",
         prompt_guide: "It is a photorealistic SDXL model. Write 25-60 words as comma-separated English phrases: the \
             main subject with concrete details (age, face, hair, clothing, pose, expression), then the setting, \
@@ -188,6 +194,7 @@ pub const PRESETS: &[Preset] = &[
         tags: &["Anime"],
         license: "OpenRAIL++",
         edit: false,
+        video: false,
         prompt_hint: "Contoh: 1girl, solo, long silver hair, school uniform, cherry blossoms, smile, looking at viewer",
         prompt_guide: "It is an SDXL anime model trained on Danbooru tags. Write 15-35 comma-separated lowercase \
             Danbooru tags in this order: subject count (1girl, 1boy, 2girls, no humans), character and series if \
@@ -210,6 +217,49 @@ pub const PRESETS: &[Preset] = &[
         ],
         prompt_suffix: ", masterpiece, high score, great score, absurdres",
     },
+    Preset {
+        id: "wan22",
+        name: "Wan 2.2 TI2V 5B",
+        desc: "Video dari teks atau dari gambar (frame pertama). Klip 1,5–5 detik di 480p, ~1,5–8 menit per klip.",
+        tags: &["Video"],
+        license: "Apache 2.0",
+        edit: false,
+        video: true,
+        prompt_hint: "Contoh: the cat slowly wakes up, yawns and looks out of the rainy window, static shot",
+        prompt_guide: "Write 30-70 words: briefly name the subject and setting so they stay the same, then the motion \
+            in time order (what moves, how, how fast), then the shot (static shot, slow push-in, pan, tracking shot) \
+            and the look (realistic or animated, lighting). Never write the word camera: the model may draw one. \
+            Only what can happen in a few seconds; one continuous shot.",
+        files: &[
+            FileSpec {
+                name: "Wan2.2-TI2V-5B-Q8_0.gguf",
+                url: "https://huggingface.co/QuantStack/Wan2.2-TI2V-5B-GGUF/resolve/main/Wan2.2-TI2V-5B-Q8_0.gguf",
+                size: 5_400_179_040,
+            },
+            FileSpec {
+                name: "umt5-xxl-encoder-Q8_0.gguf",
+                url: "https://huggingface.co/city96/umt5-xxl-encoder-gguf/resolve/main/umt5-xxl-encoder-Q8_0.gguf",
+                size: 6_043_068_256,
+            },
+            FileSpec {
+                name: "wan2.2_vae.safetensors",
+                url: "https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/resolve/main/split_files/vae/wan2.2_vae.safetensors",
+                size: 1_409_400_960,
+            },
+        ],
+        // Wan 2.2's own settings (shift 5, CFG 5) and 30 steps: sd.cpp's example (CFG 6, 20 steps) left purple
+        // blotches on moving parts. Tiled VAE decode: 21 s instead of 36 s per 33 frames, same picture.
+        // The negative prompt is Wan's official one, in Chinese like its training captions.
+        args: &[
+            "-M", "vid_gen",
+            "--diffusion-model", "@Wan2.2-TI2V-5B-Q8_0.gguf",
+            "--t5xxl", "@umt5-xxl-encoder-Q8_0.gguf",
+            "--vae", "@wan2.2_vae.safetensors",
+            "--cfg-scale", "5.0", "--sampling-method", "euler", "--flow-shift", "5.0", "--steps", "30", "--vae-tiling",
+            "-n", "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走",
+        ],
+        prompt_suffix: "",
+    },
 ];
 
 /// (label, ratio, width, height)
@@ -225,6 +275,19 @@ pub fn base_dir() -> PathBuf {
 
 pub fn sd_cli(base: &Path) -> PathBuf {
     base.join("bin").join("sd-cli.exe")
+}
+
+/// Video sizes in the same order as SIZES; Wan wants multiples of 32, and 480p keeps a clip to minutes.
+pub const VIDEO_SIZES: [(u32, u32); 3] = [(640, 640), (480, 832), (832, 480)];
+
+pub const FPS: u32 = 24;
+
+/// (label, frames, time on an RX 9070 XT). Wan needs 4n+1 frames; measured: 33 frames 94 s, 81 frames 244 s.
+pub const DURATIONS: [(&str, u32, &str); 3] = [("1,5 dtk", 37, "~2 mnt"), ("3 dtk", 73, "~3,5 mnt"), ("5 dtk", 121, "~7 mnt")];
+
+/// The installed video model, if any.
+pub fn video_model(models: &Path) -> Option<&'static Preset> {
+    PRESETS.iter().find(|p| p.video && installed(models, p))
 }
 
 pub fn find(id: &str) -> Option<&'static Preset> {
@@ -278,7 +341,7 @@ pub fn resolve_args(models: &Path, p: &Preset) -> Vec<String> {
             Some(file) => models.join(file).display().to_string(),
             None => a.to_string(),
         })
-        .chain(COMMON_ARGS.map(String::from))
+        .chain(COMMON_ARGS.iter().filter(|_| !p.video).map(|a| a.to_string())) // Wan's 3D VAE is slower with it
         .collect()
 }
 
@@ -335,6 +398,18 @@ mod tests {
     fn model_file_maps_to_preset_and_page() {
         assert_eq!(by_file("flux3-image-klein-Q8_0.gguf").unwrap().id, "flux3klein");
         assert_eq!(page_url(find("realvis").unwrap()), "https://huggingface.co/SG161222/RealVisXL_V5.0_Lightning");
+    }
+
+    #[test]
+    fn video_durations_fit_wan() {
+        for (_, frames, _) in DURATIONS {
+            assert_eq!(frames % 4, 1, "Wan needs 4n+1 frames");
+        }
+        for (w, h) in VIDEO_SIZES {
+            assert!(w % 32 == 0 && h % 32 == 0);
+        }
+        let wan = resolve_args(Path::new("m"), find("wan22").unwrap());
+        assert!(wan.contains(&"vid_gen".to_string()) && !wan.contains(&"--conv-direct".to_string()));
     }
 
     #[test]

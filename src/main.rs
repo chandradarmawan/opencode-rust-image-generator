@@ -6,8 +6,9 @@
 mod catalog;
 mod history;
 mod jobs;
+mod story;
 
-use catalog::{ENGINE, PRESETS, Preset, SIZES, gb};
+use catalog::{DURATIONS, ENGINE, PRESETS, Preset, SIZES, VIDEO_SIZES, gb};
 use eframe::egui::{self, Color32, RichText, Stroke, vec2};
 use history::{History, Meta};
 use jobs::{Download, Enhance, Gen, Reference, Shared, Update};
@@ -36,6 +37,7 @@ const THUMB: f32 = 150.0;
 enum Tab {
     Create,
     History,
+    Story,
     Browse,
 }
 
@@ -114,8 +116,9 @@ fn texture(ctx: &egui::Context, name: &str, img: image::RgbaImage) -> egui::Text
     ctx.load_texture(name, color, egui::TextureOptions::LINEAR)
 }
 
+/// An image, or a video's first frame.
 fn load_texture(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
-    Some(texture(ctx, "preview", image::open(path).ok()?.to_rgba8()))
+    Some(texture(ctx, "preview", history::picture(path)?.to_rgba8()))
 }
 
 fn duration_text(secs: f64) -> String {
@@ -180,6 +183,11 @@ struct App {
     strength: f32,
     /// Set by the file dialog's thread.
     picked: Shared<Option<PathBuf>>,
+    /// Buat gambar makes a clip with the video model instead of a picture.
+    video: bool,
+    /// Index into DURATIONS.
+    duration: usize,
+    story: story::Story,
 }
 
 impl App {
@@ -213,6 +221,9 @@ impl App {
             reference: None,
             strength: 0.75,
             picked: Arc::default(),
+            video: false,
+            duration: 0,
+            story: Default::default(),
         };
         // Rewrite active.cmd so gen-image picks up argument changes from a newer app version.
         if let Some(p) = app.active_preset() {
@@ -228,6 +239,15 @@ impl App {
 
     fn active_preset(&self) -> Option<&'static Preset> {
         self.active.as_deref().and_then(catalog::find)
+    }
+
+    /// The model Buat gambar uses: the video model in Video mode, else the active image model.
+    fn create_model(&self) -> Option<&'static Preset> {
+        if self.video { catalog::video_model(&self.models) } else { self.active_preset() }
+    }
+
+    fn out_size(&self) -> (u32, u32) {
+        if self.video { VIDEO_SIZES[self.size] } else { (SIZES[self.size].2, SIZES[self.size].3) }
     }
 
     fn engine_ok(&self) -> bool {
@@ -269,6 +289,7 @@ impl App {
             return Some("Pasang mesin gambar dulu (panel kiri).");
         }
         match active {
+            None if self.video => Some("Pasang Wan 2.2 di tab Jelajahi model untuk membuat video."),
             None => Some("Unduh model dulu di tab Jelajahi model."),
             Some(p) if !catalog::installed(&self.models, p) => Some("Model aktif belum terunduh lengkap."),
             _ if self.prompt.trim().is_empty() => Some("Tulis prompt dulu."),
@@ -450,7 +471,9 @@ impl App {
                     }
                     return;
                 }
-                if is_active {
+                if p.video {
+                    ui.label(RichText::new("Dipakai di mode Video dan tab Cerita").small().color(ACCENT_SOFT));
+                } else if is_active {
                     ui.label(RichText::new("Sedang dipakai").small().color(ACCENT_SOFT));
                 } else if ui.add(primary("Pakai model ini")).clicked() {
                     self.set_active(p);
@@ -481,11 +504,22 @@ impl App {
     }
 
     fn main_area(&mut self, ui: &mut egui::Ui) {
-        let active = self.active_preset();
-        let (running, status, step, started, result) = {
+        let active = self.create_model();
+        let (running, result) = {
             let g = self.job.lock().unwrap();
-            (g.running, g.status.clone(), g.step, g.started, g.result.clone())
+            (g.running, g.result.clone())
         };
+        ui.horizontal(|ui| {
+            for (video, name) in [(false, "Gambar"), (true, "Video")] {
+                if ui.selectable_label(self.video == video, RichText::new(name).strong()).clicked() {
+                    self.video = video;
+                }
+            }
+            if self.video {
+                let note = "Klip pendek 480p. Pakai gambar acuan sebagai frame pertama, atau tab Cerita untuk video beberapa adegan.";
+                ui.label(RichText::new(note).small().weak());
+            }
+        });
 
         // Take Ctrl+Enter before the text box would turn it into a newline.
         let submit = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
@@ -493,6 +527,7 @@ impl App {
             egui::TextEdit::multiline(&mut self.prompt)
                 .hint_text(match (active, self.reference.is_some()) {
                     (None, _) => "Unduh atau pilih model dulu.",
+                    (Some(p), true) if p.video => "Tulis gerakannya, contoh: she turns toward us and smiles, hair moving in the wind, slow push-in",
                     (Some(p), true) if p.edit => {
                         "Tulis perubahannya, contoh: make the background a beach at sunset, keep the person the same"
                     }
@@ -508,12 +543,26 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Ukuran");
             for (i, (name, ratio, w, h)) in SIZES.iter().enumerate() {
-                let r = ui.selectable_label(self.size == i, format!("{name}  {ratio}"));
-                if r.on_hover_text(format!("{w} × {h} px")).clicked() {
+                let (w, h) = if self.video { VIDEO_SIZES[i] } else { (*w, *h) };
+                let label = if self.video { name.to_string() } else { format!("{name}  {ratio}") };
+                if ui.selectable_label(self.size == i, label).on_hover_text(format!("{w} × {h} px")).clicked() {
                     self.size = i;
                 }
             }
         });
+        if self.video {
+            ui.horizontal(|ui| {
+                ui.label("Durasi");
+                for (i, (label, ..)) in DURATIONS.iter().enumerate() {
+                    if ui.selectable_label(self.duration == i, *label).clicked() {
+                        self.duration = i;
+                    }
+                }
+                let (w, h) = self.out_size();
+                let eta = DURATIONS[self.duration].2;
+                ui.label(RichText::new(format!("{w} × {h}, {} fps  ·  {eta} di GPU 16 GB", catalog::FPS)).small().weak());
+            });
+        }
         ui.horizontal(|ui| {
             ui.label("Simpan ke");
             let width = (ui.available_width() - 120.0).max(160.0);
@@ -526,30 +575,17 @@ impl App {
         ui.add_space(4.0);
 
         if running {
-            ui.horizontal(|ui| {
-                let secs = started.map_or(0.0, |t| t.elapsed().as_secs_f64());
-                let (frac, text) = match step {
-                    Some((a, b)) => (a as f32 / b as f32, format!("Langkah {a}/{b}  ·  {}", duration_text(secs))),
-                    None => (0.0, format!("Menyiapkan  ·  {}", duration_text(secs))),
-                };
-                let bar = egui::ProgressBar::new(frac).fill(ACCENT).text(text).desired_width(ui.available_width() - 90.0);
-                ui.add(bar);
-                if ui.button("Batal").clicked() {
-                    self.job.lock().unwrap().cancel();
-                }
-            });
-            ui.label(RichText::new(&status).small().weak());
+            self.progress(ui);
         } else {
             let blocker = self.blocker(active);
             ui.horizontal(|ui| {
                 let go = ui.add_enabled(blocker.is_none(), primary("Generate").min_size(vec2(150.0, 36.0)));
                 if let (Some(p), None, true) = (active, blocker, go.clicked() || submit) {
                     self.preview = None; // dropping the handle frees the old texture
-                    let (_, _, w, h) = SIZES[self.size];
                     let out = PathBuf::from(self.outdir.trim());
                     let reference = self.reference.as_ref().map(|(path, _)| Reference { path: path.clone(), strength: self.strength });
-                    let (ctx, prompt) = (ui.ctx().clone(), self.prompt.clone());
-                    jobs::generate(ctx, self.base.clone(), p, prompt, (w, h), reference, out, self.job.clone());
+                    let (ctx, prompt, frames) = (ui.ctx().clone(), self.prompt.clone(), DURATIONS[self.duration].1);
+                    jobs::generate(ctx, self.base.clone(), p, prompt, self.out_size(), reference, frames, out, self.job.clone());
                 }
                 ui.label(RichText::new(blocker.unwrap_or("atau tekan Ctrl+Enter")).small().weak());
             });
@@ -566,21 +602,23 @@ impl App {
                 if running {
                     centered(ui, |ui| {
                         ui.add(egui::Spinner::new().size(36.0).color(ACCENT_SOFT));
-                        ui.label(RichText::new("Sedang membuat gambar...").weak());
+                        let what = if self.video { "video (beberapa menit)" } else { "gambar" };
+                        ui.label(RichText::new(format!("Sedang membuat {what}...")).weak());
                     });
                     return;
                 }
                 match result {
                     Some(Ok((path, took))) => self.result_view(ui, &path, took),
                     Some(Err(e)) => centered(ui, |ui| {
-                        ui.label(RichText::new("Gagal membuat gambar").strong().color(ERR));
+                        ui.label(RichText::new("Gagal").strong().color(ERR));
                         ui.label(RichText::new(e).color(ERR));
                     }),
                     None => {
                         let logo = egui::load::SizedTexture::new(self.logo.id(), vec2(56.0, 56.0));
                         centered(ui, |ui| {
                             ui.add(egui::Image::from_texture(logo).tint(Color32::from_white_alpha(90)));
-                            ui.label(RichText::new("Hasil gambar akan muncul di sini").size(16.0).weak());
+                            let what = if self.video { "video" } else { "gambar" };
+                            ui.label(RichText::new(format!("Hasil {what} akan muncul di sini")).size(16.0).weak());
                             ui.label(RichText::new("Tulis prompt, pilih ukuran, lalu tekan Generate.").small().weak());
                         });
                     }
@@ -588,14 +626,37 @@ impl App {
             });
     }
 
+    /// Progress and Batal while a generation, or a Cerita batch, runs.
+    fn progress(&mut self, ui: &mut egui::Ui) {
+        let (status, step, started, batch) = {
+            let g = self.job.lock().unwrap();
+            (g.status.clone(), g.step, g.started, g.batch)
+        };
+        ui.horizontal(|ui| {
+            let secs = duration_text(started.map_or(0.0, |t| t.elapsed().as_secs_f64()));
+            let item = batch.map_or(String::new(), |(i, n)| format!("{i} dari {n}  ·  "));
+            let (frac, text) = match step {
+                Some((a, b)) => (a as f32 / b as f32, format!("{item}Langkah {a}/{b}  ·  {secs}")),
+                None => (0.0, format!("{item}Menyiapkan  ·  {secs}")),
+            };
+            let bar = egui::ProgressBar::new(frac).fill(ACCENT).text(text).desired_width(ui.available_width() - 90.0);
+            ui.add(bar);
+            if ui.button("Batal").clicked() {
+                self.job.lock().unwrap().cancel();
+            }
+        });
+        ui.label(RichText::new(&status).small().weak());
+    }
+
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for (tab, name) in [(Tab::Create, "Buat gambar"), (Tab::History, "Riwayat"), (Tab::Browse, "Jelajahi model")] {
+            let tabs = [(Tab::Create, "Buat"), (Tab::Story, "Cerita"), (Tab::History, "Riwayat"), (Tab::Browse, "Jelajahi model")];
+            for (tab, name) in tabs {
                 if ui.selectable_label(self.tab == tab, RichText::new(name).size(16.0)).clicked() {
                     self.open_tab(tab, ui.ctx());
                 }
             }
-            if let (Tab::Create, Some(p)) = (self.tab, self.active_preset()) {
+            if let (Tab::Create, Some(p)) = (self.tab, self.create_model()) {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| badge(ui, p.name, ACCENT_SOFT));
             }
         });
@@ -629,7 +690,7 @@ impl App {
         let picked = picked.map(|i| (i.path.clone(), i.meta.clone()));
         let mut refresh = false;
         ui.horizontal(|ui| {
-            let n = if count == history::MAX_ITEMS { format!("{count} gambar terbaru") } else { format!("{count} gambar") };
+            let n = if count == history::MAX_ITEMS { format!("{count} hasil terbaru") } else { format!("{count} hasil") };
             ui.label(RichText::new(format!("{n} di {}", self.outdir.trim())).small().weak());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 refresh = ui.button("Muat ulang").clicked();
@@ -645,8 +706,8 @@ impl App {
         let Some(h) = &self.history else { return };
         if h.items.is_empty() {
             centered(ui, |ui| {
-                ui.label(RichText::new("Belum ada gambar di folder ini").size(16.0).weak());
-                ui.label(RichText::new("Gambar yang kamu buat akan muncul di sini.").small().weak());
+                ui.label(RichText::new("Belum ada gambar atau video di folder ini").size(16.0).weak());
+                ui.label(RichText::new("Hasil yang kamu buat akan muncul di sini.").small().weak());
             });
             return;
         }
@@ -672,6 +733,13 @@ impl App {
                         None => {
                             painter.text(rect.center(), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(24.0), ERR);
                         }
+                    }
+                    if history::is_video(&item.path) {
+                        let tag = egui::Rect::from_min_size(rect.left_bottom() + vec2(6.0, -26.0), vec2(30.0, 20.0));
+                        ui.painter().rect_filled(tag, 5, Color32::from_black_alpha(170));
+                        let c = tag.center(); // a play triangle: the default fonts have no ▶
+                        let play = vec![c + vec2(-4.0, -6.0), c + vec2(6.0, 0.0), c + vec2(-4.0, 6.0)];
+                        ui.painter().add(egui::Shape::convex_polygon(play, Color32::WHITE, Stroke::NONE));
                     }
                     let selected = self.selected.as_ref() == Some(&item.path);
                     let hovered = resp.hovered();
@@ -743,10 +811,11 @@ impl App {
                     self.msg = "Prompt disalin.".into();
                 }
             }
-            if ui.button("Jadikan acuan").on_hover_text("Edit atau gambar ulang gambar ini").clicked() {
+            let video = history::is_video(path);
+            if !video && ui.button("Jadikan acuan").on_hover_text("Edit, gambar ulang, atau animasikan gambar ini").clicked() {
                 self.set_reference(ui.ctx(), path.to_path_buf());
             }
-            if ui.button("Buka").clicked() {
+            if ui.button(if video { "Putar" } else { "Buka" }).clicked() {
                 jobs::open(path);
             }
             if ui.button("Tampilkan di folder").clicked() {
@@ -756,11 +825,11 @@ impl App {
                 self.confirm_delete_image = ui.button("Hapus").clicked();
                 return;
             }
-            let yes = egui::Button::new(RichText::new("Ya, hapus gambar").color(Color32::WHITE)).fill(ERR.gamma_multiply(0.75));
+            let yes = egui::Button::new(RichText::new("Ya, hapus file").color(Color32::WHITE)).fill(ERR.gamma_multiply(0.75));
             if ui.add(yes).clicked() {
                 match fs::remove_file(path) {
                     Ok(()) => {
-                        self.msg = "Gambar dihapus.".into();
+                        self.msg = "File dihapus.".into();
                         self.selected = None;
                         self.preview = None;
                         deleted = true;
@@ -783,11 +852,14 @@ impl App {
         let prompt = meta.prompt.as_str();
         self.prompt = prompt.strip_suffix(suffix).filter(|_| !suffix.is_empty()).unwrap_or(prompt).to_string();
         self.prompt_before = None;
-        if let Some(i) = SIZES.iter().position(|&(_, _, w, h)| meta.size == format!("{w}x{h}")) {
+        self.video = preset.is_some_and(|p| p.video);
+        let sizes: Vec<(u32, u32)> = if self.video { VIDEO_SIZES.to_vec() } else { SIZES.iter().map(|s| (s.2, s.3)).collect() };
+        if let Some(i) = sizes.iter().position(|(w, h)| meta.size == format!("{w}x{h}")) {
             self.size = i;
         }
         self.msg = "Prompt dipakai lagi.".into();
-        if let Some(p) = preset.filter(|p| catalog::installed(&self.models, p) && self.active.as_deref() != Some(p.id)) {
+        let other = |p: &&Preset| !p.video && catalog::installed(&self.models, p) && self.active.as_deref() != Some(p.id);
+        if let Some(p) = preset.filter(other) {
             self.set_active(p);
         }
         self.tab = Tab::Create;
@@ -813,6 +885,7 @@ impl App {
                 ui.label(RichText::new(name).small());
                 let mode = match active {
                     Some(p) if p.edit => format!("{} mengedit gambar ini: tulis apa yang diubah.", p.name),
+                    Some(p) if p.video => format!("{} memakai gambar ini sebagai frame pertama: tulis gerakannya.", p.name),
                     Some(p) => format!("{} menggambar ulang dari gambar ini (img2img).", p.name),
                     None => String::new(),
                 };
@@ -826,7 +899,7 @@ impl App {
         if pick {
             jobs::pick_image(ui.ctx().clone(), self.picked.clone());
         }
-        if self.reference.is_some() && active.is_some_and(|p| !p.edit) {
+        if self.reference.is_some() && active.is_some_and(|p| !p.edit && !p.video) {
             ui.horizontal(|ui| {
                 ui.label("Perubahan");
                 ui.add(egui::Slider::new(&mut self.strength, 0.3..=0.95).show_value(false));
@@ -872,10 +945,9 @@ impl App {
                 )
                 .on_disabled_hover_text("Tulis ide atau prompt dulu.");
             if let (true, Some(p)) = (btn.clicked(), active) {
-                let (_, _, w, h) = SIZES[self.size];
                 self.enhance_error = None;
                 let reference = self.reference.as_ref().map(|(path, _)| path.clone());
-                jobs::enhance(ui.ctx().clone(), p, self.prompt.clone(), (w, h), reference, self.enhance.clone());
+                jobs::enhance(ui.ctx().clone(), p, self.prompt.clone(), self.out_size(), reference, self.enhance.clone());
             }
             if self.prompt_before.is_some()
                 && ui.button("Kembalikan").on_hover_text("Pakai lagi prompt sebelum diperbaiki").clicked()
@@ -898,13 +970,14 @@ impl App {
                     ui.ctx().copy_text(path.display().to_string());
                     self.msg = "Path gambar disalin.".into();
                 }
-                if ui.button("Jadikan acuan").on_hover_text("Edit atau gambar ulang gambar ini").clicked() {
+                let video = history::is_video(path);
+                if !video && ui.button("Jadikan acuan").on_hover_text("Edit, gambar ulang, atau animasikan gambar ini").clicked() {
                     self.set_reference(ui.ctx(), path.to_path_buf());
                 }
                 if ui.button("Tampilkan di folder").clicked() {
                     jobs::reveal(path);
                 }
-                if ui.button("Buka").clicked() {
+                if ui.add(primary(if video { "Putar" } else { "Buka" })).clicked() {
                     jobs::open(path);
                 }
             });
@@ -939,7 +1012,7 @@ impl eframe::App for App {
         }
         // First model a new user downloads becomes the active one, no extra click needed.
         if self.active_preset().is_none() {
-            if let Some(p) = PRESETS.iter().find(|p| catalog::installed(&self.models, p)) {
+            if let Some(p) = PRESETS.iter().find(|p| !p.video && catalog::installed(&self.models, p)) {
                 self.set_active(p);
             }
         }
@@ -964,6 +1037,7 @@ impl eframe::App for App {
                 self.tab_bar(ui);
                 match self.tab {
                     Tab::Create => self.main_area(ui),
+                    Tab::Story => self.story_view(ui),
                     Tab::History => self.history_view(ui),
                     Tab::Browse => self.browse_view(ui),
                 }

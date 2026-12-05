@@ -1,8 +1,11 @@
-//! Riwayat: the PNGs in the output folder, newest first, with the prompt sd-cli stored in each file.
+//! Riwayat: the images and videos in the output folder, newest first, with the prompt sd-cli stored in each file.
 
+use crate::jobs::NO_WINDOW;
 use eframe::egui;
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 
@@ -32,13 +35,54 @@ pub struct History {
 pub const MAX_ITEMS: usize = 300;
 const THUMB: u32 = 320;
 
-/// PNG files in `dir`, newest first.
+pub fn is_video(path: &Path) -> bool {
+    path.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4"))
+}
+
+/// The first frame of a video, through ffmpeg.
+pub fn first_frame(path: &Path) -> Option<image::DynamicImage> {
+    let o = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
+        .creation_flags(NO_WINDOW)
+        .output()
+        .ok()?;
+    image::load_from_memory(&o.stdout).ok()
+}
+
+/// A picture for any output: the image itself, or a video's first frame.
+pub fn picture(path: &Path) -> Option<image::DynamicImage> {
+    if is_video(path) { first_frame(path) } else { image::open(path).ok() }
+}
+
+/// sd-cli keeps a video's settings in the mp4 comment tag, as DGL script lines like `prompt = "..."`.
+fn video_meta(path: &Path) -> Option<Meta> {
+    let o = Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "format_tags=comment", "-of", "default=nw=1:nk=1"])
+        .arg(path)
+        .creation_flags(NO_WINDOW)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&o.stdout);
+    let field = |key: &str| {
+        text.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix(" = ")).map(|v| v.trim_matches('"').to_string())
+    };
+    let model = field("model_path")?;
+    Some(Meta {
+        prompt: field("prompt")?.replace("\\\"", "\""),
+        model: model.rsplit(['/', '\\']).next().unwrap_or_default().to_string(),
+        size: format!("{}x{}", field("width")?, field("height")?),
+    })
+}
+
+/// Images and videos in `dir`, newest first.
 pub fn list(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<_> = fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("png")))
+        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("png") || x.eq_ignore_ascii_case("mp4")))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     files.sort_by(|a, b| b.0.cmp(&a.0));
@@ -53,9 +97,13 @@ impl History {
         let ctx = ctx.clone();
         thread::spawn(move || {
             for (i, path) in todo.iter().enumerate() {
-                let bytes = fs::read(path).unwrap_or_default();
-                let meta = png_parameters(&bytes).map(|s| parse_meta(&s));
-                let thumb = image::load_from_memory(&bytes).ok().map(|img| {
+                let (meta, img) = if is_video(path) {
+                    (video_meta(path), first_frame(path))
+                } else {
+                    let bytes = fs::read(path).unwrap_or_default();
+                    (png_parameters(&bytes).map(|s| parse_meta(&s)), image::load_from_memory(&bytes).ok())
+                };
+                let thumb = img.map(|img| {
                     let t = img.thumbnail(THUMB, THUMB).to_rgba8();
                     egui::ColorImage::from_rgba_unmultiplied([t.width() as usize, t.height() as usize], t.as_raw())
                 });

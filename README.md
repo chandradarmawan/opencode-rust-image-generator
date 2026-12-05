@@ -16,8 +16,14 @@ A small Windows desktop app (Rust + egui) to run local image models with
   detailed prompt written for the active model (sentences for Z-Image and FLUX, Danbooru tags for Animagine).
   With a reference image, Claude looks at it first. Needs [Claude Code](https://claude.com/claude-code),
   logged in once; it runs `claude -p` with no tools, or only Read on a copy of the reference image.
-- **History:** the "Riwayat" tab shows the images in the output folder with the prompt, model and size
-  stored in each PNG. "Pakai lagi" puts that prompt, size and model back to make a variation.
+- **Video:** switch "Buat" to Video for a 1.5, 3 or 5 second clip with Wan 2.2 TI2V 5B, from text or with a
+  reference image as the first frame (480p; about 2 / 3.5 / 7 minutes on a 16 GB GPU).
+- **Story video ("Cerita"):** write a story idea and get a short video in four steps: Claude writes 3-6 scenes
+  (an image prompt and a motion prompt each, repeating how the characters look so they stay the same), the
+  active image model draws each scene, Wan animates each picture, and the clips are joined into one MP4.
+  Every scene can be edited and redone before the next step.
+- **History:** the "Riwayat" tab shows the images and videos in the output folder with the prompt, model and
+  size stored in each file. "Pakai lagi" puts that prompt, size and model back to make a variation.
 - **OpenCode:** the active model is also used by `gen-image.cmd`, so the agent can make images too.
 - **One-click engine install:** the app downloads the stable-diffusion.cpp Vulkan build for you.
 - **Update check:** the app tells you when a newer release is out.
@@ -28,7 +34,8 @@ The app's interface is in Indonesian.
 
 - Windows 10/11, 64-bit
 - A GPU with Vulkan support; 8 GB VRAM or more is recommended
-- 8–11 GB of free disk space per model
+- 8–13 GB of free disk space per model
+- For video: [FFmpeg](https://ffmpeg.org) on `PATH` (`winget install Gyan.FFmpeg`)
 
 ## Install
 
@@ -55,6 +62,7 @@ Everything lives in `%USERPROFILE%\sd-cpp`:
 | [FLUX.3 Image Klein](https://huggingface.co/leejet/flux-3-image-klein-GGUF) | newest FLUX: sharp detail, text in images; 16 steps | 10.8 GB (VAE shared with FLUX.2 Klein) |
 | [RealVisXL V5 Lightning](https://huggingface.co/SG161222/RealVisXL_V5.0_Lightning) | realistic photos and faces; 5 steps | 7.3 GB (VAE shared with Animagine) |
 | [Animagine XL 4.0](https://huggingface.co/cagliostrolab/animagine-xl-4.0) | anime, prompts written as tags | 7.3 GB |
+| [Wan 2.2 TI2V 5B](https://huggingface.co/QuantStack/Wan2.2-TI2V-5B-GGUF) | video clips from text or a first frame; used by Video and Cerita | 12.9 GB |
 
 Each model has its own license; check its page before using images commercially.
 To add a model, add an entry to `PRESETS` in [`src/catalog.rs`](src/catalog.rs) and rebuild.

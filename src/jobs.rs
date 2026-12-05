@@ -13,7 +13,7 @@ use std::{fs, thread};
 
 pub type Shared<T> = Arc<Mutex<T>>;
 
-const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW: no console flashes for child processes
+pub(crate) const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW: no console flashes for child processes
 
 pub const REPO: &str = "chandradarmawan/opencode-rust-image-generator";
 
@@ -204,6 +204,8 @@ pub struct Gen {
     pub step: Option<(u32, u32)>,
     pub started: Option<Instant>,
     pub result: Option<Result<(PathBuf, Duration), String>>,
+    /// "Cerita" batch: (current item, items).
+    pub batch: Option<(usize, usize)>,
     last_error: Option<String>,
     cancel: bool,
     pid: Option<u32>,
@@ -299,7 +301,7 @@ unsafe extern "system" {
 }
 
 /// Local time as "20261205-143346", the same format gen-image.cmd uses.
-fn local_stamp() -> String {
+pub(crate) fn local_stamp() -> String {
     let mut t = WinTime::default();
     // SAFETY: GetLocalTime only writes the SYSTEMTIME struct it is given.
     unsafe { GetLocalTime(&mut t) };
@@ -313,13 +315,14 @@ pub fn generate(
     prompt: String,
     (w, h): (u32, u32),
     reference: Option<Reference>,
+    frames: u32,
     outdir: PathBuf,
     st: Shared<Gen>,
 ) {
     let started = Instant::now();
     *st.lock().unwrap() = Gen { running: true, started: Some(started), status: "Menyiapkan...".into(), ..Default::default() };
     thread::spawn(move || {
-        let result = run_sd(&ctx, &base, p, &prompt, (w, h), reference.as_ref(), &outdir, &st);
+        let result = run_sd(&ctx, &base, p, &prompt, (w, h), reference.as_ref(), frames, &outdir, &st);
         let mut g = st.lock().unwrap();
         g.running = false;
         g.pid = None;
@@ -328,6 +331,92 @@ pub fn generate(
         drop(g);
         ctx.request_repaint();
     });
+}
+
+/// One generation in a "Cerita" batch.
+pub struct Task {
+    pub scene: usize,
+    pub preset: &'static Preset,
+    pub prompt: String,
+    pub size: (u32, u32),
+    pub frames: u32,
+    /// First frame of a clip.
+    pub input: Option<PathBuf>,
+}
+
+/// Run `tasks` one after another on the generation state, so its progress bar shows them and nothing else
+/// starts meanwhile. Each finished file lands in `done`; stops at the first error or on Batal.
+pub fn generate_batch(
+    ctx: egui::Context,
+    base: PathBuf,
+    tasks: Vec<Task>,
+    outdir: PathBuf,
+    st: Shared<Gen>,
+    done: Shared<Vec<(usize, Result<PathBuf, String>)>>,
+) {
+    {
+        let mut g = st.lock().unwrap();
+        let result = g.result.take(); // keep the Buat gambar tab's last result
+        *g = Gen { running: true, status: "Menyiapkan...".into(), result, ..Default::default() };
+    }
+    thread::spawn(move || {
+        let n = tasks.len();
+        for (i, t) in tasks.into_iter().enumerate() {
+            {
+                let mut g = st.lock().unwrap();
+                if g.cancel {
+                    break;
+                }
+                (g.batch, g.step, g.started) = (Some((i + 1, n)), None, Some(Instant::now()));
+            }
+            let reference = t.input.map(|path| Reference { path, strength: 0.75 });
+            let result = run_sd(&ctx, &base, t.preset, &t.prompt, t.size, reference.as_ref(), t.frames, &outdir, &st);
+            if st.lock().unwrap().cancel {
+                break;
+            }
+            let failed = result.is_err();
+            done.lock().unwrap().push((t.scene, result));
+            ctx.request_repaint();
+            if failed {
+                break;
+            }
+        }
+        let mut g = st.lock().unwrap();
+        (g.running, g.pid, g.batch) = (false, None, None);
+        drop(g);
+        ctx.request_repaint();
+    });
+}
+
+pub const FFMPEG_MISSING: &str = "Video butuh FFmpeg. Pasang lewat terminal: winget install Gyan.FFmpeg, lalu buka ulang app.";
+
+pub fn ffmpeg_ok() -> bool {
+    Command::new("ffmpeg").arg("-version").creation_flags(NO_WINDOW).output().is_ok_and(|o| o.status.success())
+}
+
+/// Glue clips into one video without re-encoding: they share size, fps and codec.
+pub fn join_clips(clips: &[PathBuf], out: &Path) -> Result<(), String> {
+    let list = std::env::temp_dir().join("image-models-clips.txt");
+    // ffmpeg's concat list: forward slashes, single quotes escaped as '\''
+    let text: String = clips
+        .iter()
+        .map(|c| format!("file '{}'\n", c.display().to_string().replace('\\', "/").replace('\'', "'\\''")))
+        .collect();
+    fs::write(&list, text).map_err(|e| e.to_string())?;
+    let o = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
+        .arg(&list)
+        .args(["-c", "copy"])
+        .arg(out)
+        .creation_flags(NO_WINDOW)
+        .output()
+        .map_err(|_| FFMPEG_MISSING.to_string())?;
+    if o.status.success() {
+        Ok(())
+    } else {
+        let why = String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or_default().to_string();
+        Err(format!("Gagal menggabung video: {why}"))
+    }
 }
 
 /// "Gambar acuan" for a generation.
@@ -379,26 +468,35 @@ fn run_sd(
     prompt: &str,
     (w, h): (u32, u32),
     reference: Option<&Reference>,
+    frames: u32,
     outdir: &Path,
     st: &Shared<Gen>,
 ) -> Result<PathBuf, String> {
     if sd_busy() {
         return Err("Masih ada proses generate lain (OpenCode / terminal). Tunggu selesai lalu coba lagi.".into());
     }
+    if p.video && !ffmpeg_ok() {
+        return Err(FFMPEG_MISSING.into()); // sd-cli writes .mp4 through ffmpeg
+    }
     st.lock().unwrap().status = "Mengosongkan VRAM (unload model Ollama)...".into();
     unload_ollama();
     fs::create_dir_all(outdir).map_err(|e| format!("Folder output tidak bisa dibuat: {e}"))?;
-    let out = outdir.join(format!("img-{}.png", local_stamp()));
-    let mut image_args: Vec<std::ffi::OsString> = Vec::new();
+    let out = outdir.join(if p.video { format!("vid-{}.mp4", local_stamp()) } else { format!("img-{}.png", local_stamp()) });
+    let mut extra: Vec<std::ffi::OsString> = Vec::new();
     if let Some(r) = reference {
         let img = prepare_reference(&r.path, (w, h), p.edit)?;
-        let args: &[&str] = if p.edit { &["-r"] } else { &["--strength", &format!("{:.2}", r.strength), "-i"] };
-        image_args.extend(args.iter().map(Into::into));
-        image_args.push(img.into());
+        let strength = format!("{:.2}", r.strength);
+        // edit: reference image; video: first frame; otherwise img2img
+        let args: &[&str] = if p.edit { &["-r"] } else if p.video { &["-i"] } else { &["--strength", &strength, "-i"] };
+        extra.extend(args.iter().map(Into::into));
+        extra.push(img.into());
+    }
+    if p.video {
+        extra.extend(["--video-frames".into(), frames.to_string().into(), "--fps".into(), catalog::FPS.to_string().into()]);
     }
     let mut child = Command::new(catalog::sd_cli(base))
         .args(catalog::resolve_args(&base.join("models"), p))
-        .args(image_args)
+        .args(extra)
         .arg("-p")
         .arg(format!("{}{}", prompt.trim(), p.prompt_suffix))
         .args(["-W", &w.to_string(), "-H", &h.to_string(), "-s", "-1", "-o"])
@@ -473,6 +571,19 @@ impl Enhance {
 const LOOK: &str = "The image is reference.png in the current folder: look at it with the Read tool first.";
 
 fn system_prompt(p: &Preset, (w, h): (u32, u32), reference: bool) -> String {
+    if p.video {
+        let start = if reference {
+            format!(" The clip starts from an existing image. {LOOK} Describe what happens next, keeping its subject and setting.")
+        } else {
+            String::new()
+        };
+        return format!(
+            "You write prompts for {}, a local model that makes short video clips ({w}x{h}, a few seconds).{start} {}\n\
+             The user gives an idea, in any language. Keep every detail they gave.\n\
+             Output only the prompt, written in English, on one line: no quotes around it, no markdown, no explanation.",
+            p.name, p.prompt_guide
+        );
+    }
     if reference && p.edit {
         return format!(
             "You write edit instructions for {}, a local model that edits an existing image. {LOOK} \
@@ -525,10 +636,24 @@ pub fn enhance(
     reference: Option<PathBuf>,
     st: Shared<Enhance>,
 ) {
+    let system = system_prompt(p, size, reference.is_some());
+    ask_claude(ctx, system, idea, reference, true, st);
+}
+
+/// Ask Claude Code with any system prompt. `one_line` flattens the reply into a prompt; otherwise it is
+/// kept as written (the scene list for "Cerita").
+pub fn ask_claude(
+    ctx: egui::Context,
+    system: String,
+    idea: String,
+    reference: Option<PathBuf>,
+    one_line: bool,
+    st: Shared<Enhance>,
+) {
     *st.lock().unwrap() = Enhance { running: true, ..Default::default() };
     thread::spawn(move || {
-        let system = system_prompt(p, size, reference.is_some());
         let result = run_claude(&system, &idea, reference.as_deref(), &st);
+        let result = result.map(|t| if one_line { clean_prompt(&t) } else { t });
         let mut s = st.lock().unwrap();
         s.running = false;
         s.pid = None;
@@ -582,7 +707,7 @@ fn run_claude(system: &str, idea: &str, reference: Option<&Path>, st: &Shared<En
         let _ = stdin.write_all(idea.as_bytes()); // dropping stdin closes it, so claude starts
     }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let text = clean_prompt(&String::from_utf8_lossy(&out.stdout));
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() || text.is_empty() {
         let why = String::from_utf8_lossy(&out.stderr).trim().lines().next().unwrap_or_default().to_string();
         let why = if why.is_empty() { text } else { why };
