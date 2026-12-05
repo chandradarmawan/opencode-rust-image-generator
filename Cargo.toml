@@ -1,9 +1,10 @@
 [package]
 name = "image-models"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "Desktop app to download, switch and run local image models (stable-diffusion.cpp) for OpenCode"
 repository = "https://github.com/chandradarmawan/opencode-rust-image-generator"
+license = "MIT"
 publish = false
 
 [dependencies]

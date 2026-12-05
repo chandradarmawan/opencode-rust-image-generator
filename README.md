@@ -77,3 +77,7 @@ on `PATH`, for example from [WinLibs](https://winlibs.com).
 
 The [release workflow](.github/workflows/release.yml) tests, builds and publishes the exe.
 Installed apps see the new version on their next start.
+
+## License
+
+[MIT](LICENSE) for this app. The models it downloads and stable-diffusion.cpp have their own licenses.
