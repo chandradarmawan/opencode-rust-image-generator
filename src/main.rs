@@ -162,7 +162,7 @@ impl App {
         let update = Arc::new(Mutex::new(Update::Checking));
         jobs::check_update(ctx.clone(), update.clone());
         let logo = image::load_from_memory(include_bytes!("../assets/icon.png")).expect("embedded icon").to_rgba8();
-        Self {
+        let app = Self {
             active: catalog::read_active(&base),
             outdir: base.join("output").display().to_string(),
             models: base.join("models"),
@@ -177,7 +177,17 @@ impl App {
             logo: texture(ctx, "logo", logo),
             confirm_delete: None,
             msg: String::new(),
+        };
+        // Rewrite active.cmd so gen-image picks up argument changes from a newer app version.
+        if let Some(p) = app.active_preset() {
+            let _ = app.write_active(p);
         }
+        app
+    }
+
+    fn write_active(&self, p: &Preset) -> std::io::Result<()> {
+        fs::create_dir_all(&self.base)?;
+        fs::write(self.base.join("active.cmd"), catalog::active_cmd(&self.models, p))
     }
 
     fn active_preset(&self) -> Option<&'static Preset> {
@@ -193,8 +203,7 @@ impl App {
     }
 
     fn set_active(&mut self, p: &'static Preset) {
-        let _ = fs::create_dir_all(&self.base);
-        match fs::write(self.base.join("active.cmd"), catalog::active_cmd(&self.models, p)) {
+        match self.write_active(p) {
             Ok(()) => {
                 self.active = Some(p.id.to_string());
                 self.msg = format!("{} sekarang aktif. OpenCode ikut memakai model ini.", p.name);

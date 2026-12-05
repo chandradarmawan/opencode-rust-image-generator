@@ -40,7 +40,7 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         id: "zimage",
         name: "Z-Image Turbo",
-        desc: "Realistis / foto. Cepat, 8 langkah (~25 detik).",
+        desc: "Realistis / foto. 8 langkah (~18 detik).",
         prompt_hint: "Contoh: a cozy wooden cabin in snowy mountains at dusk, warm window light, cinematic photo",
         files: &[
             FileSpec {
@@ -66,7 +66,7 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         id: "klein",
         name: "FLUX.2 Klein 4B",
-        desc: "Serba bisa, patuh prompt, bisa menulis teks di gambar. Sangat cepat, 4 langkah.",
+        desc: "Paling cepat (~9 detik). Serba bisa, patuh prompt, bisa menulis teks di gambar.",
         prompt_hint: "Contoh: a neon sign that reads OPEN LATE on a rainy street at night, reflections, photo",
         files: &[
             FileSpec {
@@ -92,7 +92,7 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         id: "animagine",
         name: "Animagine XL 4.0",
-        desc: "Gaya anime (SDXL). Prompt paling bagus pakai tag. 28 langkah (~40 detik).",
+        desc: "Gaya anime (SDXL). Prompt paling bagus pakai tag. 28 langkah (~17 detik).",
         prompt_hint: "Contoh: 1girl, solo, long silver hair, school uniform, cherry blossoms, smile, looking at viewer",
         files: &[
             FileSpec {
@@ -160,6 +160,10 @@ pub fn has_partial(models: &Path, p: &Preset) -> bool {
     p.files.iter().any(|f| models.join(format!("{}.part", f.name)).exists())
 }
 
+/// Added to every model: direct convolution in the VAE. With the default (im2col) the 1024 px decode
+/// needs a huge buffer and took 25-27 s on an RX 9070 XT (Vulkan); direct takes 1.5 s, same pixels.
+const COMMON_ARGS: [&str; 2] = ["--conv-direct", "auto,vae=on"];
+
 pub fn resolve_args(models: &Path, p: &Preset) -> Vec<String> {
     p.args
         .iter()
@@ -167,6 +171,7 @@ pub fn resolve_args(models: &Path, p: &Preset) -> Vec<String> {
             Some(file) => models.join(file).display().to_string(),
             None => a.to_string(),
         })
+        .chain(COMMON_ARGS.map(String::from))
         .collect()
 }
 
@@ -216,6 +221,7 @@ mod tests {
         assert!(s.contains(r#"-n "lowres, bad anatomy"#));
         assert!(s.contains(r#"--cfg-scale 5 --steps 28"#));
         assert!(s.contains("set \"PROMPT_SUFFIX=, masterpiece"));
+        assert!(s.contains(r#"--conv-direct "auto,vae=on""#));
     }
 
     #[test]
