@@ -312,13 +312,14 @@ pub fn generate(
     p: &'static Preset,
     prompt: String,
     (w, h): (u32, u32),
+    reference: Option<Reference>,
     outdir: PathBuf,
     st: Shared<Gen>,
 ) {
     let started = Instant::now();
     *st.lock().unwrap() = Gen { running: true, started: Some(started), status: "Menyiapkan...".into(), ..Default::default() };
     thread::spawn(move || {
-        let result = run_sd(&ctx, &base, p, &prompt, (w, h), &outdir, &st);
+        let result = run_sd(&ctx, &base, p, &prompt, (w, h), reference.as_ref(), &outdir, &st);
         let mut g = st.lock().unwrap();
         g.running = false;
         g.pid = None;
@@ -329,12 +330,55 @@ pub fn generate(
     });
 }
 
+/// "Gambar acuan" for a generation.
+#[derive(Clone)]
+pub struct Reference {
+    pub path: PathBuf,
+    /// img2img only: how much may change, 0..1.
+    pub strength: f32,
+}
+
+/// sd-cli stretches an img2img image to WxH, so crop it to that shape first. An edit reference keeps its
+/// shape and is only scaled to about the output's pixel count. Both become PNG (the app also takes JPG).
+fn prepare_reference(src: &Path, (w, h): (u32, u32), edit: bool) -> Result<PathBuf, String> {
+    use image::imageops::FilterType;
+    let img = image::open(src).map_err(|e| format!("Gambar acuan tidak bisa dibaca ({}): {e}", src.display()))?;
+    let img = if edit {
+        let scale = (f64::from(w * h) / f64::from(img.width() * img.height())).sqrt().min(1.0);
+        img.resize((f64::from(img.width()) * scale) as u32, (f64::from(img.height()) * scale) as u32, FilterType::Triangle)
+    } else {
+        img.resize_to_fill(w, h, FilterType::Triangle)
+    };
+    let out = std::env::temp_dir().join("image-models-reference.png");
+    img.to_rgb8().save(&out).map_err(|e| format!("Gambar acuan tidak bisa disiapkan: {e}"))?;
+    Ok(out)
+}
+
+/// Windows' own file dialog through PowerShell, so the app needs no dialog crate. Runs on its own thread
+/// and puts the chosen file in `out`; cancelling leaves it as it was.
+pub fn pick_image(ctx: egui::Context, out: Shared<Option<PathBuf>>) {
+    const SCRIPT: &str = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; \
+        $owner = New-Object Windows.Forms.Form -Property @{ TopMost = $true }; \
+        $d = New-Object Windows.Forms.OpenFileDialog -Property @{ Title = 'Pilih gambar acuan'; \
+        Filter = 'Gambar (PNG, JPG)|*.png;*.jpg;*.jpeg' }; if ($d.ShowDialog($owner) -eq 'OK') { $d.FileName }";
+    thread::spawn(move || {
+        let ps = Command::new("powershell").args(["-NoProfile", "-STA", "-Command", SCRIPT]).creation_flags(NO_WINDOW).output();
+        let Ok(o) = ps else { return };
+        let path = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if !path.is_empty() {
+            *out.lock().unwrap() = Some(PathBuf::from(path));
+            ctx.request_repaint();
+        }
+    });
+}
+
 fn run_sd(
     ctx: &egui::Context,
     base: &Path,
     p: &Preset,
     prompt: &str,
     (w, h): (u32, u32),
+    reference: Option<&Reference>,
     outdir: &Path,
     st: &Shared<Gen>,
 ) -> Result<PathBuf, String> {
@@ -345,8 +389,16 @@ fn run_sd(
     unload_ollama();
     fs::create_dir_all(outdir).map_err(|e| format!("Folder output tidak bisa dibuat: {e}"))?;
     let out = outdir.join(format!("img-{}.png", local_stamp()));
+    let mut image_args: Vec<std::ffi::OsString> = Vec::new();
+    if let Some(r) = reference {
+        let img = prepare_reference(&r.path, (w, h), p.edit)?;
+        let args: &[&str] = if p.edit { &["-r"] } else { &["--strength", &format!("{:.2}", r.strength), "-i"] };
+        image_args.extend(args.iter().map(Into::into));
+        image_args.push(img.into());
+    }
     let mut child = Command::new(catalog::sd_cli(base))
         .args(catalog::resolve_args(&base.join("models"), p))
+        .args(image_args)
         .arg("-p")
         .arg(format!("{}{}", prompt.trim(), p.prompt_suffix))
         .args(["-W", &w.to_string(), "-H", &h.to_string(), "-s", "-1", "-o"])
@@ -417,7 +469,20 @@ impl Enhance {
     }
 }
 
-fn system_prompt(p: &Preset, (w, h): (u32, u32)) -> String {
+/// Where Claude finds the reference image: the only file in the folder it runs in.
+const LOOK: &str = "The image is reference.png in the current folder: look at it with the Read tool first.";
+
+fn system_prompt(p: &Preset, (w, h): (u32, u32), reference: bool) -> String {
+    if reference && p.edit {
+        return format!(
+            "You write edit instructions for {}, a local model that edits an existing image. {LOOK} \
+             The user describes the change, in any language. Rewrite it into ONE clear English instruction of \
+             10-40 words: say exactly what to change, then what must stay the same. Keep every detail they gave. If \
+             words should appear in the image, put them in single quotes.\n\
+             Output only the instruction, on one line: no quotes around it, no markdown, no explanation.",
+            p.name
+        );
+    }
     let frame = match w.cmp(&h) {
         std::cmp::Ordering::Equal => "square",
         std::cmp::Ordering::Less => "portrait",
@@ -425,12 +490,20 @@ fn system_prompt(p: &Preset, (w, h): (u32, u32)) -> String {
     };
     format!(
         "You write prompts for {name}, a text-to-image model that runs locally. {guide}\n\
-         The image will be {w}x{h} pixels ({frame}); compose for that frame.\n\
+         The image will be {w}x{h} pixels ({frame}); compose for that frame.{redraw}\n\
          The user gives an idea or a rough prompt, in any language. Keep every subject, detail and constraint they \
          gave and only add what makes the picture clearer. If it is already a good prompt, improve it lightly.\n\
-         Output only the prompt, on one line: no quotes around it, no markdown, no explanation.",
+         Output only the prompt, written in English, on one line: no quotes around it, no markdown, no explanation.",
         name = p.name,
         guide = p.prompt_guide,
+        redraw = if reference {
+            format!(
+                " It is redrawn from an existing image. {LOOK} Describe the whole picture the user wants, keeping \
+                 what is in that image unless they ask to change it."
+            )
+        } else {
+            String::new()
+        },
     )
 }
 
@@ -444,10 +517,18 @@ fn clean_prompt(s: &str) -> String {
 }
 
 /// Ask Claude Code (`claude -p`, the user's own login) to rewrite `idea` into a prompt for `p`.
-pub fn enhance(ctx: egui::Context, p: &'static Preset, idea: String, size: (u32, u32), st: Shared<Enhance>) {
+pub fn enhance(
+    ctx: egui::Context,
+    p: &'static Preset,
+    idea: String,
+    size: (u32, u32),
+    reference: Option<PathBuf>,
+    st: Shared<Enhance>,
+) {
     *st.lock().unwrap() = Enhance { running: true, ..Default::default() };
     thread::spawn(move || {
-        let result = run_claude(&system_prompt(p, size), &idea, &st);
+        let system = system_prompt(p, size, reference.is_some());
+        let result = run_claude(&system, &idea, reference.as_deref(), &st);
         let mut s = st.lock().unwrap();
         s.running = false;
         s.pid = None;
@@ -457,15 +538,27 @@ pub fn enhance(ctx: egui::Context, p: &'static Preset, idea: String, size: (u32,
     });
 }
 
-fn run_claude(system: &str, idea: &str, st: &Shared<Enhance>) -> Result<String, String> {
+fn run_claude(system: &str, idea: &str, reference: Option<&Path>, st: &Shared<Enhance>) -> Result<String, String> {
     use std::io::Write;
-    // No tools, no MCP servers, no user/project settings (so no hooks or plugins), no saved session,
-    // and a neutral working folder so no project CLAUDE.md leaks in. The idea goes through stdin,
-    // so text starting with "-" is never read as an option.
+    // No MCP servers, no user/project settings (so no hooks or plugins), no saved session, and a neutral
+    // working folder so no project CLAUDE.md leaks in. With a reference image the only tool is Read, and
+    // without --allowedTools print mode may only read inside its own folder, which holds just that image.
+    // The idea goes through stdin, so text starting with "-" is never read as an option.
+    let (tools, cwd) = match reference {
+        Some(src) => {
+            let dir = std::env::temp_dir().join("image-models-enhance");
+            let img = image::open(src).map_err(|e| format!("Gambar acuan tidak bisa dibaca: {e}"))?;
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let small = img.thumbnail(768, 768).to_rgb8(); // fewer tokens, same content
+            small.save(dir.join("reference.png")).map_err(|e| e.to_string())?;
+            ("Read", dir)
+        }
+        None => ("", std::env::temp_dir()),
+    };
     let mut child = Command::new("claude")
-        .args(["-p", "--model", ENHANCE_MODEL, "--tools", "", "--strict-mcp-config", "--setting-sources", ""])
+        .args(["-p", "--model", ENHANCE_MODEL, "--tools", tools, "--strict-mcp-config", "--setting-sources", ""])
         .args(["--no-session-persistence", "--system-prompt", system])
-        .current_dir(std::env::temp_dir())
+        .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -572,8 +665,22 @@ mod tests {
     fn enhanced_prompt_is_cleaned_and_system_prompt_fits_the_model() {
         assert_eq!(clean_prompt("\"a cat\nsleeping,  sign reads \"HI\"\"\n"), "a cat sleeping, sign reads 'HI'");
         assert_eq!(clean_prompt("`1girl, solo`"), "1girl, solo");
-        let anime = system_prompt(catalog::find("animagine").unwrap(), (832, 1216));
-        assert!(anime.contains("Animagine XL 4.0") && anime.contains("Danbooru") && anime.contains("832x1216 pixels (portrait)"));
+        let anime = system_prompt(catalog::find("animagine").unwrap(), (832, 1216), false);
+        assert!(anime.contains("Animagine XL 4.0") && anime.contains("written in English") && anime.contains("Danbooru") && anime.contains("832x1216 pixels (portrait)"));
+        let edit = system_prompt(catalog::find("klein").unwrap(), (1024, 1024), true);
+        assert!(edit.contains("edit instructions") && edit.contains("reference.png") && !edit.contains("40-90 words"));
+        assert!(system_prompt(catalog::find("zimage").unwrap(), (1024, 1024), true).contains("redrawn from an existing image. The image is reference.png"));
+    }
+
+    #[test]
+    fn img2img_reference_is_cropped_to_the_output_shape() {
+        let src = std::env::temp_dir().join("image-models-ref-test.jpg");
+        image::RgbImage::new(400, 300).save(&src).unwrap();
+        let out = prepare_reference(&src, (832, 1216), false).unwrap();
+        assert_eq!(image::image_dimensions(&out).unwrap(), (832, 1216));
+        let out = prepare_reference(&src, (1024, 1024), true).unwrap(); // smaller than 1 MP: kept as is
+        assert_eq!(image::image_dimensions(&out).unwrap(), (400, 300));
+        let _ = fs::remove_file(src);
     }
 
     #[test]

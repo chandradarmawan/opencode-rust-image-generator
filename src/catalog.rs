@@ -14,6 +14,11 @@ pub struct Preset {
     pub id: &'static str,
     pub name: &'static str,
     pub desc: &'static str,
+    /// Shown as badges in "Jelajahi model".
+    pub tags: &'static [&'static str],
+    pub license: &'static str,
+    /// Edits a reference image (`-r`); other models redraw it as img2img (`-i`).
+    pub edit: bool,
     pub prompt_hint: &'static str,
     /// How Claude should write prompts for this model ("Perbaiki prompt").
     pub prompt_guide: &'static str,
@@ -37,12 +42,27 @@ const QWEN3_4B: FileSpec = FileSpec {
     size: 3_306_261_600,
 };
 
+const FLUX2_VAE: FileSpec = FileSpec {
+    name: "flux2-vae.safetensors",
+    url: "https://huggingface.co/Comfy-Org/flux2-dev/resolve/main/split_files/vae/flux2-vae.safetensors",
+    size: 336_213_556,
+};
+
+const SDXL_VAE: FileSpec = FileSpec {
+    name: "sdxl_vae.safetensors",
+    url: "https://huggingface.co/madebyollin/sdxl-vae-fp16-fix/resolve/main/sdxl_vae.safetensors",
+    size: 334_641_162,
+};
+
 // ponytail: hardcoded catalog; add a model = add an entry here and rebuild.
 pub const PRESETS: &[Preset] = &[
     Preset {
         id: "zimage",
         name: "Z-Image Turbo",
         desc: "Realistis / foto. 8 langkah (~18 detik).",
+        tags: &["Foto"],
+        license: "Apache 2.0",
+        edit: false,
         prompt_hint: "Contoh: a cozy wooden cabin in snowy mountains at dusk, warm window light, cinematic photo",
         prompt_guide: "It is photorealistic and understands natural English sentences. Write 40-90 words: the main \
             subject first with concrete details (appearance, clothing, pose, expression), then the setting, lighting \
@@ -74,6 +94,9 @@ pub const PRESETS: &[Preset] = &[
         id: "klein",
         name: "FLUX.2 Klein 4B",
         desc: "Paling cepat (~9 detik). Serba bisa, patuh prompt, bisa menulis teks di gambar.",
+        tags: &["Serba bisa", "Teks", "Cepat", "Edit gambar"],
+        license: "Apache 2.0",
+        edit: true,
         prompt_hint: "Contoh: a neon sign that reads OPEN LATE on a rainy street at night, reflections, photo",
         prompt_guide: "It follows natural English closely and can render text. Write 40-90 words: the main subject \
             first with concrete details, then the setting, lighting, composition and camera, style and mood. If the \
@@ -86,11 +109,7 @@ pub const PRESETS: &[Preset] = &[
                 size: 4_300_629_440,
             },
             QWEN3_4B,
-            FileSpec {
-                name: "flux2-vae.safetensors",
-                url: "https://huggingface.co/Comfy-Org/flux2-dev/resolve/main/split_files/vae/flux2-vae.safetensors",
-                size: 336_213_556,
-            },
+            FLUX2_VAE,
         ],
         args: &[
             "--diffusion-model", "@flux-2-klein-4b-Q8_0.gguf",
@@ -101,9 +120,74 @@ pub const PRESETS: &[Preset] = &[
         prompt_suffix: "",
     },
     Preset {
+        id: "flux3klein",
+        name: "FLUX.3 Klein",
+        desc: "Generasi terbaru FLUX. Detail paling tajam, patuh prompt, bisa menulis teks. 16 langkah (~26 detik, edit ~50 detik).",
+        tags: &["Serba bisa", "Teks", "Edit gambar", "Terbaru"],
+        license: "FLUX Kommunity",
+        edit: true,
+        prompt_hint: "Contoh: a ceramic mug with the words GOOD MORNING on a sunny kitchen table, product photo",
+        prompt_guide: "It follows natural English closely and renders text well. Write 40-90 words: the main subject \
+            first with concrete details, then the setting, lighting, composition and camera, style and mood. If the \
+            image should contain words, put the exact words in single quotes and say where and in what lettering \
+            they appear. Be specific and visual; avoid empty words like beautiful or stunning.",
+        files: &[
+            FileSpec {
+                name: "flux3-image-klein-Q8_0.gguf",
+                url: "https://huggingface.co/leejet/flux-3-image-klein-GGUF/resolve/main/flux3-image-klein-Q8_0.gguf",
+                size: 6_151_716_032,
+            },
+            FileSpec {
+                name: "Qwen3VL-4B-Instruct-Q8_0.gguf",
+                url: "https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/main/Qwen3VL-4B-Instruct-Q8_0.gguf",
+                size: 4_280_406_144,
+            },
+            FLUX2_VAE,
+        ],
+        args: &[
+            "--diffusion-model", "@flux3-image-klein-Q8_0.gguf",
+            "--llm", "@Qwen3VL-4B-Instruct-Q8_0.gguf",
+            "--vae", "@flux2-vae.safetensors",
+            "--cfg-scale", "1.0", "--steps", "16", "--sampling-method", "euler",
+        ],
+        prompt_suffix: "",
+    },
+    Preset {
+        id: "realvis",
+        name: "RealVisXL V5 Lightning",
+        desc: "Foto realistis (SDXL), wajah dan kulit natural. 5 langkah (~8 detik).",
+        tags: &["Foto", "Cepat"],
+        license: "OpenRAIL++",
+        edit: false,
+        prompt_hint: "Contoh: RAW photo, portrait of an old fisherman, weathered face, golden hour, 85mm, film grain",
+        prompt_guide: "It is a photorealistic SDXL model. Write 25-60 words as comma-separated English phrases: the \
+            main subject with concrete details (age, face, hair, clothing, pose, expression), then the setting, \
+            lighting, camera and lens (shot size, angle, focal length, depth of field) and photo style (RAW photo, \
+            film grain, color grading). Do not add negative words; they are handled separately.",
+        files: &[
+            FileSpec {
+                name: "RealVisXL_V5.0_Lightning_fp16.safetensors",
+                url: "https://huggingface.co/SG161222/RealVisXL_V5.0_Lightning/resolve/main/RealVisXL_V5.0_Lightning_fp16.safetensors",
+                size: 6_938_065_512,
+            },
+            SDXL_VAE,
+        ],
+        // Settings from the model card: 5 steps, CFG 1-2, DPM++ SDE Karras.
+        args: &[
+            "-m", "@RealVisXL_V5.0_Lightning_fp16.safetensors",
+            "--vae", "@sdxl_vae.safetensors",
+            "--cfg-scale", "1.5", "--steps", "5", "--sampling-method", "dpm++2m_sde", "--scheduler", "karras",
+            "-n", "octane render, render, drawing, anime, bad photo, bad photography, worst quality, low quality, blurry, bad teeth, deformed lips, bad anatomy, bad proportions, deformed iris, deformed pupils, deformed eyes, deformed face, ugly face, deformed hands, bad hands, fused fingers, mutation, disfigured",
+        ],
+        prompt_suffix: "",
+    },
+    Preset {
         id: "animagine",
         name: "Animagine XL 4.0",
         desc: "Gaya anime (SDXL). Prompt paling bagus pakai tag. 28 langkah (~17 detik).",
+        tags: &["Anime"],
+        license: "OpenRAIL++",
+        edit: false,
         prompt_hint: "Contoh: 1girl, solo, long silver hair, school uniform, cherry blossoms, smile, looking at viewer",
         prompt_guide: "It is an SDXL anime model trained on Danbooru tags. Write 15-35 comma-separated lowercase \
             Danbooru tags in this order: subject count (1girl, 1boy, 2girls, no humans), character and series if \
@@ -116,11 +200,7 @@ pub const PRESETS: &[Preset] = &[
                 url: "https://huggingface.co/cagliostrolab/animagine-xl-4.0/resolve/main/animagine-xl-4.0-opt.safetensors",
                 size: 6_938_350_040,
             },
-            FileSpec {
-                name: "sdxl_vae.safetensors",
-                url: "https://huggingface.co/madebyollin/sdxl-vae-fp16-fix/resolve/main/sdxl_vae.safetensors",
-                size: 334_641_162,
-            },
+            SDXL_VAE,
         ],
         args: &[
             "-m", "@animagine-xl-4.0-opt.safetensors",
@@ -149,6 +229,17 @@ pub fn sd_cli(base: &Path) -> PathBuf {
 
 pub fn find(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.id == id)
+}
+
+/// The preset whose files include `file`, e.g. the "Model:" name sd-cli writes into each PNG.
+pub fn by_file(file: &str) -> Option<&'static Preset> {
+    PRESETS.iter().find(|p| p.files.iter().any(|f| f.name == file))
+}
+
+/// Hugging Face page of the preset's main file.
+pub fn page_url(p: &Preset) -> &'static str {
+    let url = p.files[0].url;
+    url.find("/resolve/").map_or(url, |i| &url[..i])
 }
 
 pub fn gb(bytes: u64) -> f64 {
@@ -238,6 +329,12 @@ mod tests {
         assert!(s.contains(r#"--cfg-scale 5 --steps 28"#));
         assert!(s.contains("set \"PROMPT_SUFFIX=, masterpiece"));
         assert!(s.contains(r#"--conv-direct "auto,vae=on""#));
+    }
+
+    #[test]
+    fn model_file_maps_to_preset_and_page() {
+        assert_eq!(by_file("flux3-image-klein-Q8_0.gguf").unwrap().id, "flux3klein");
+        assert_eq!(page_url(find("realvis").unwrap()), "https://huggingface.co/SG161222/RealVisXL_V5.0_Lightning");
     }
 
     #[test]
