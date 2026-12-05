@@ -1,0 +1,229 @@
+//! Model catalog, the image engine, and the files shared with `gen-image.cmd`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy)]
+pub struct FileSpec {
+    pub name: &'static str,
+    pub url: &'static str,
+    pub size: u64,
+}
+
+pub struct Preset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub desc: &'static str,
+    pub prompt_hint: &'static str,
+    pub files: &'static [FileSpec],
+    /// sd-cli arguments; "@name" means a file in the models folder.
+    pub args: &'static [&'static str],
+    pub prompt_suffix: &'static str,
+}
+
+/// stable-diffusion.cpp, Vulkan build (works on AMD, NVIDIA and Intel GPUs). The zip has no subfolder.
+pub const ENGINE: FileSpec = FileSpec {
+    name: "sd-master-f036d77-bin-win-vulkan-x64.zip",
+    url: "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1195-f036d77/sd-master-f036d77-bin-win-vulkan-x64.zip",
+    size: 32_496_514,
+};
+
+// Z-Image Turbo and FLUX.2 Klein 4B were trained with the same Qwen3-4B text encoder.
+const QWEN3_4B: FileSpec = FileSpec {
+    name: "Qwen3-4B-Instruct-2507-Q6_K.gguf",
+    url: "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q6_K.gguf",
+    size: 3_306_261_600,
+};
+
+// ponytail: hardcoded catalog; add a model = add an entry here and rebuild.
+pub const PRESETS: &[Preset] = &[
+    Preset {
+        id: "zimage",
+        name: "Z-Image Turbo",
+        desc: "Realistis / foto. Cepat, 8 langkah (~25 detik).",
+        prompt_hint: "Contoh: a cozy wooden cabin in snowy mountains at dusk, warm window light, cinematic photo",
+        files: &[
+            FileSpec {
+                name: "z_image_turbo-Q8_0.gguf",
+                url: "https://huggingface.co/leejet/Z-Image-Turbo-GGUF/resolve/main/z_image_turbo-Q8_0.gguf",
+                size: 6_577_440_704,
+            },
+            QWEN3_4B,
+            FileSpec {
+                name: "ae.safetensors",
+                url: "https://huggingface.co/Comfy-Org/Z-Image-Turbo/resolve/main/split_files/vae/ae.safetensors",
+                size: 335_304_388,
+            },
+        ],
+        args: &[
+            "--diffusion-model", "@z_image_turbo-Q8_0.gguf",
+            "--llm", "@Qwen3-4B-Instruct-2507-Q6_K.gguf",
+            "--vae", "@ae.safetensors",
+            "--cfg-scale", "1.0", "--steps", "8",
+        ],
+        prompt_suffix: "",
+    },
+    Preset {
+        id: "klein",
+        name: "FLUX.2 Klein 4B",
+        desc: "Serba bisa, patuh prompt, bisa menulis teks di gambar. Sangat cepat, 4 langkah.",
+        prompt_hint: "Contoh: a neon sign that reads OPEN LATE on a rainy street at night, reflections, photo",
+        files: &[
+            FileSpec {
+                name: "flux-2-klein-4b-Q8_0.gguf",
+                url: "https://huggingface.co/leejet/FLUX.2-klein-4B-GGUF/resolve/main/flux-2-klein-4b-Q8_0.gguf",
+                size: 4_300_629_440,
+            },
+            QWEN3_4B,
+            FileSpec {
+                name: "flux2-vae.safetensors",
+                url: "https://huggingface.co/Comfy-Org/flux2-dev/resolve/main/split_files/vae/flux2-vae.safetensors",
+                size: 336_213_556,
+            },
+        ],
+        args: &[
+            "--diffusion-model", "@flux-2-klein-4b-Q8_0.gguf",
+            "--llm", "@Qwen3-4B-Instruct-2507-Q6_K.gguf",
+            "--vae", "@flux2-vae.safetensors",
+            "--cfg-scale", "1.0", "--steps", "4",
+        ],
+        prompt_suffix: "",
+    },
+    Preset {
+        id: "animagine",
+        name: "Animagine XL 4.0",
+        desc: "Gaya anime (SDXL). Prompt paling bagus pakai tag. 28 langkah (~40 detik).",
+        prompt_hint: "Contoh: 1girl, solo, long silver hair, school uniform, cherry blossoms, smile, looking at viewer",
+        files: &[
+            FileSpec {
+                name: "animagine-xl-4.0-opt.safetensors",
+                url: "https://huggingface.co/cagliostrolab/animagine-xl-4.0/resolve/main/animagine-xl-4.0-opt.safetensors",
+                size: 6_938_350_040,
+            },
+            FileSpec {
+                name: "sdxl_vae.safetensors",
+                url: "https://huggingface.co/madebyollin/sdxl-vae-fp16-fix/resolve/main/sdxl_vae.safetensors",
+                size: 334_641_162,
+            },
+        ],
+        args: &[
+            "-m", "@animagine-xl-4.0-opt.safetensors",
+            "--vae", "@sdxl_vae.safetensors",
+            "--cfg-scale", "5", "--steps", "28", "--sampling-method", "euler_a",
+            "-n", "lowres, bad anatomy, bad hands, text, error, missing finger, extra digits, fewer digits, cropped, worst quality, low quality, low score, bad score, average score, signature, watermark, username, blurry",
+        ],
+        prompt_suffix: ", masterpiece, high score, great score, absurdres",
+    },
+];
+
+/// (label, ratio, width, height)
+pub const SIZES: [(&str, &str, u32, u32); 3] = [
+    ("Kotak", "1:1", 1024, 1024),
+    ("Potret", "2:3", 832, 1216),
+    ("Lanskap", "3:2", 1216, 832),
+];
+
+pub fn base_dir() -> PathBuf {
+    PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("sd-cpp")
+}
+
+pub fn sd_cli(base: &Path) -> PathBuf {
+    base.join("bin").join("sd-cli.exe")
+}
+
+pub fn find(id: &str) -> Option<&'static Preset> {
+    PRESETS.iter().find(|p| p.id == id)
+}
+
+pub fn gb(bytes: u64) -> f64 {
+    bytes as f64 / 1e9
+}
+
+pub fn file_ok(models: &Path, f: &FileSpec) -> bool {
+    fs::metadata(models.join(f.name)).is_ok_and(|m| m.len() == f.size)
+}
+
+pub fn installed(models: &Path, p: &Preset) -> bool {
+    p.files.iter().all(|f| file_ok(models, f))
+}
+
+pub fn total_bytes(p: &Preset) -> u64 {
+    p.files.iter().map(|f| f.size).sum()
+}
+
+pub fn missing_bytes(models: &Path, p: &Preset) -> u64 {
+    p.files.iter().filter(|f| !file_ok(models, f)).map(|f| f.size).sum()
+}
+
+/// An interrupted download left a `.part` file that the next download resumes.
+pub fn has_partial(models: &Path, p: &Preset) -> bool {
+    p.files.iter().any(|f| models.join(format!("{}.part", f.name)).exists())
+}
+
+pub fn resolve_args(models: &Path, p: &Preset) -> Vec<String> {
+    p.args
+        .iter()
+        .map(|a| match a.strip_prefix('@') {
+            Some(file) => models.join(file).display().to_string(),
+            None => a.to_string(),
+        })
+        .collect()
+}
+
+/// Batch file read by gen-image.cmd. First line carries the preset id for the app.
+pub fn active_cmd(models: &Path, p: &Preset) -> String {
+    let args: Vec<String> = resolve_args(models, p)
+        .into_iter()
+        .map(|a| if a.contains([' ', ',', '\\']) { format!("\"{a}\"") } else { a })
+        .collect();
+    format!(
+        "@rem active={}\r\nset \"MODEL_NAME={}\"\r\nset MODEL_ARGS={}\r\nset \"PROMPT_SUFFIX={}\"\r\n",
+        p.id,
+        p.name,
+        args.join(" "),
+        p.prompt_suffix
+    )
+}
+
+pub fn read_active(base: &Path) -> Option<String> {
+    let s = fs::read_to_string(base.join("active.cmd")).ok()?;
+    Some(s.lines().next()?.strip_prefix("@rem active=")?.trim().to_string())
+}
+
+/// Delete a preset's files, keeping files that another installed preset still uses.
+pub fn delete_preset(models: &Path, p: &Preset) {
+    for f in p.files {
+        let shared = PRESETS
+            .iter()
+            .any(|o| o.id != p.id && o.files.iter().any(|g| g.name == f.name) && installed(models, o));
+        if !shared {
+            let _ = fs::remove_file(models.join(f.name));
+        }
+        let _ = fs::remove_file(models.join(format!("{}.part", f.name)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_cmd_quotes_paths_and_negative_prompt() {
+        let models = Path::new(r"C:\Users\x\sd-cpp\models");
+        let s = active_cmd(models, find("animagine").unwrap());
+        assert!(s.starts_with("@rem active=animagine\r\n"));
+        assert!(s.contains(r#"-m "C:\Users\x\sd-cpp\models\animagine-xl-4.0-opt.safetensors""#));
+        assert!(s.contains(r#"-n "lowres, bad anatomy"#));
+        assert!(s.contains(r#"--cfg-scale 5 --steps 28"#));
+        assert!(s.contains("set \"PROMPT_SUFFIX=, masterpiece"));
+    }
+
+    #[test]
+    fn every_preset_arg_file_is_in_its_file_list() {
+        for p in PRESETS {
+            for a in p.args.iter().filter_map(|a| a.strip_prefix('@')) {
+                assert!(p.files.iter().any(|f| f.name == a), "{}: {a} missing from files", p.id);
+            }
+        }
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "image-models"
+version = "1.0.0"
+edition = "2024"
+description = "Desktop app to download, switch and run local image models (stable-diffusion.cpp) for OpenCode"
+repository = "https://github.com/chandradarmawan/opencode-rust-image-generator"
+publish = false
+
+[dependencies]
+# OpenGL (glow) instead of the default wgpu: wgpu panics when VRAM runs out,
+# which happens while sd-cli and a chat model fill the GPU.
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+
+[build-dependencies]
+winresource = "0.1.34"

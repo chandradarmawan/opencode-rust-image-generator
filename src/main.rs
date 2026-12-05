@@ -1,0 +1,587 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! Image Models: download / switch / delete local image models for stable-diffusion.cpp
+//! and generate images with the active one. The active model is written to
+//! %USERPROFILE%\sd-cpp\active.cmd, which gen-image.cmd (used by OpenCode and the terminal) also reads.
+
+mod catalog;
+mod jobs;
+
+use catalog::{ENGINE, PRESETS, Preset, SIZES, gb};
+use eframe::egui::{self, Color32, RichText, Stroke, vec2};
+use jobs::{Download, Gen, Shared, Update};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const BG: Color32 = Color32::from_rgb(20, 20, 26);
+const SIDEBAR: Color32 = Color32::from_rgb(25, 25, 32);
+const CARD: Color32 = Color32::from_rgb(33, 33, 42);
+const BORDER: Color32 = Color32::from_rgb(52, 52, 64);
+const INPUT: Color32 = Color32::from_rgb(15, 15, 20);
+const ACCENT: Color32 = Color32::from_rgb(118, 92, 255);
+const ACCENT_SOFT: Color32 = Color32::from_rgb(175, 158, 255);
+const OK: Color32 = Color32::from_rgb(90, 205, 130);
+const WARN: Color32 = Color32::from_rgb(240, 185, 80);
+const ERR: Color32 = Color32::from_rgb(245, 110, 110);
+
+fn setup_style(ctx: &egui::Context) {
+    use egui::{FontId, TextStyle};
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.all_styles_mut(|s| {
+        s.text_styles.insert(TextStyle::Heading, FontId::proportional(21.0));
+        s.text_styles.insert(TextStyle::Body, FontId::proportional(14.5));
+        s.text_styles.insert(TextStyle::Button, FontId::proportional(14.5));
+        s.text_styles.insert(TextStyle::Small, FontId::proportional(12.0));
+        s.spacing.item_spacing = vec2(8.0, 8.0);
+        s.spacing.button_padding = vec2(12.0, 6.0);
+        s.spacing.interact_size.y = 30.0;
+        let v = &mut s.visuals;
+        v.panel_fill = BG;
+        v.window_fill = CARD;
+        v.extreme_bg_color = INPUT;
+        v.faint_bg_color = CARD;
+        v.hyperlink_color = ACCENT_SOFT;
+        v.selection.bg_fill = ACCENT.gamma_multiply(0.6);
+        v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+        v.window_corner_radius = 10.into();
+        v.menu_corner_radius = 8.into();
+        let w = &mut v.widgets;
+        for wv in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+            wv.corner_radius = 8.into();
+        }
+        w.noninteractive.bg_stroke = Stroke::new(1.0, BORDER); // panel borders and separators
+        w.inactive.weak_bg_fill = Color32::from_rgb(46, 46, 58);
+        w.inactive.bg_fill = Color32::from_rgb(46, 46, 58);
+        w.hovered.weak_bg_fill = Color32::from_rgb(62, 62, 78);
+        w.hovered.bg_fill = Color32::from_rgb(62, 62, 78);
+        w.active.weak_bg_fill = ACCENT;
+        w.active.bg_fill = ACCENT;
+    });
+}
+
+fn primary(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text).strong().color(Color32::WHITE)).fill(ACCENT)
+}
+
+fn card(highlight: Option<Color32>) -> egui::Frame {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(if highlight.is_some() { 1.5 } else { 1.0 }, highlight.unwrap_or(BORDER)))
+        .corner_radius(12)
+        .inner_margin(14)
+}
+
+fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.18))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(7, 2))
+        .show(ui, |ui| ui.label(RichText::new(text).small().strong().color(color)));
+}
+
+fn dot(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 4.0, color);
+}
+
+/// Lay out `add` in the middle of the remaining space.
+fn centered(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let h = ui.available_height();
+    ui.vertical_centered(|ui| {
+        ui.add_space((h / 2.0 - 50.0).max(0.0));
+        add(ui);
+    });
+}
+
+fn texture(ctx: &egui::Context, name: &str, img: image::RgbaImage) -> egui::TextureHandle {
+    let size = [img.width() as usize, img.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    ctx.load_texture(name, color, egui::TextureOptions::LINEAR)
+}
+
+fn load_texture(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
+    Some(texture(ctx, "preview", image::open(path).ok()?.to_rgba8()))
+}
+
+fn duration_text(secs: f64) -> String {
+    if secs < 90.0 { format!("{secs:.0} dtk") } else { format!("{:.0} mnt", secs / 60.0) }
+}
+
+/// Progress bar, speed and a cancel button while a download runs; its error once it failed.
+/// Returns true while it runs.
+fn download_progress(ui: &mut egui::Ui, dl: Option<&Shared<Download>>, dir: &Path) -> bool {
+    let Some(dl) = dl else { return false };
+    let mut d = dl.lock().unwrap();
+    if let Some(e) = &d.error {
+        let color = if d.cancelled() { ui.visuals().weak_text_color() } else { ERR };
+        ui.label(RichText::new(e).small().color(color));
+        return false;
+    }
+    if !d.running() {
+        return false;
+    }
+    let got = d.progress(dir);
+    let speed = d.speed(got);
+    let frac = if d.total > 0 { got as f32 / d.total as f32 } else { 0.0 };
+    let mut text = format!("{:.0}%  ·  {:.2} / {:.2} GB", frac * 100.0, gb(got), gb(d.total));
+    if speed > 0.0 {
+        let left = d.total.saturating_sub(got) as f64 / speed;
+        text += &format!("  ·  {:.1} MB/s  ·  sisa ~{}", speed / 1e6, duration_text(left));
+    }
+    ui.add(egui::ProgressBar::new(frac).fill(ACCENT).text(RichText::new(text).small()));
+    if ui.button("Batal").on_hover_text("Bagian yang sudah terunduh disimpan, bisa dilanjutkan nanti").clicked() {
+        d.cancel();
+    }
+    true
+}
+
+struct App {
+    base: PathBuf,
+    models: PathBuf,
+    active: Option<String>,
+    downloads: HashMap<&'static str, Shared<Download>>,
+    engine: Option<Shared<Download>>,
+    job: Shared<Gen>,
+    update: Shared<Update>,
+    prompt: String,
+    size: usize,
+    outdir: String,
+    preview: Option<(PathBuf, egui::TextureHandle)>,
+    logo: egui::TextureHandle,
+    confirm_delete: Option<&'static str>,
+    msg: String,
+}
+
+impl App {
+    fn new(ctx: &egui::Context) -> Self {
+        let base = catalog::base_dir();
+        let update = Arc::new(Mutex::new(Update::Checking));
+        jobs::check_update(ctx.clone(), update.clone());
+        let logo = image::load_from_memory(include_bytes!("../assets/icon.png")).expect("embedded icon").to_rgba8();
+        Self {
+            active: catalog::read_active(&base),
+            outdir: base.join("output").display().to_string(),
+            models: base.join("models"),
+            base,
+            downloads: HashMap::new(),
+            engine: None,
+            job: Arc::default(),
+            update,
+            prompt: String::new(),
+            size: 0,
+            preview: None,
+            logo: texture(ctx, "logo", logo),
+            confirm_delete: None,
+            msg: String::new(),
+        }
+    }
+
+    fn active_preset(&self) -> Option<&'static Preset> {
+        self.active.as_deref().and_then(catalog::find)
+    }
+
+    fn engine_ok(&self) -> bool {
+        catalog::sd_cli(&self.base).exists()
+    }
+
+    fn any_download(&self) -> bool {
+        self.downloads.values().chain(self.engine.iter()).any(|d| d.lock().unwrap().running())
+    }
+
+    fn set_active(&mut self, p: &'static Preset) {
+        let _ = fs::create_dir_all(&self.base);
+        match fs::write(self.base.join("active.cmd"), catalog::active_cmd(&self.models, p)) {
+            Ok(()) => {
+                self.active = Some(p.id.to_string());
+                self.msg = format!("{} sekarang aktif. OpenCode ikut memakai model ini.", p.name);
+            }
+            Err(e) => self.msg = format!("Gagal menyimpan model aktif: {e}"),
+        }
+    }
+
+    /// Why Generate can't run right now, if it can't.
+    fn blocker(&self, active: Option<&Preset>) -> Option<&'static str> {
+        if !self.engine_ok() {
+            return Some("Pasang mesin gambar dulu (panel kiri).");
+        }
+        match active {
+            None => Some("Pilih model di panel kiri."),
+            Some(p) if !catalog::installed(&self.models, p) => Some("Model aktif belum terunduh lengkap."),
+            _ if self.prompt.trim().is_empty() => Some("Tulis prompt dulu."),
+            _ => None,
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let logo = egui::load::SizedTexture::new(self.logo.id(), vec2(26.0, 26.0));
+            ui.add(egui::Image::from_texture(logo));
+            ui.label(RichText::new("Image Models").size(18.0).strong());
+            ui.label(RichText::new(format!("v{VERSION}")).small().weak());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.link("GitHub").on_hover_text("Kode sumber dan rilis").clicked() {
+                    jobs::open(format!("https://github.com/{}", jobs::REPO));
+                }
+                let update = self.update.lock().unwrap().clone();
+                if let Update::Available(tag) = update {
+                    let btn = ui.add(primary(&format!("Update {tag} tersedia")));
+                    if btn.on_hover_text("Buka halaman rilis untuk mengunduh versi baru").clicked() {
+                        jobs::open(format!("https://github.com/{}/releases/latest", jobs::REPO));
+                    }
+                }
+            });
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let engine = self.engine_ok();
+            dot(ui, if engine { OK } else { WARN });
+            ui.label(RichText::new(if engine { "Mesin siap" } else { "Mesin belum terpasang" }).small());
+            ui.separator();
+            let active = match self.active_preset() {
+                Some(p) => format!("Model aktif: {}", p.name),
+                None => "Belum ada model aktif".into(),
+            };
+            ui.label(RichText::new(active).small());
+            if !self.msg.is_empty() {
+                ui.separator();
+                ui.label(RichText::new(&self.msg).small().weak());
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let text = match &*self.update.lock().unwrap() {
+                    Update::Checking => "Mengecek update...",
+                    Update::Latest => "Versi terbaru",
+                    Update::Available(_) => "Ada versi baru",
+                    Update::Unknown => "",
+                };
+                ui.label(RichText::new(text).small().weak());
+            });
+        });
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Model gambar").heading());
+        ui.label(RichText::new("Model aktif juga dipakai OpenCode lewat gen-image.").small().weak());
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let installing = self.engine.as_ref().is_some_and(|e| e.lock().unwrap().running());
+            if !self.engine_ok() || installing {
+                self.engine_card(ui);
+                ui.add_space(10.0);
+            }
+            for p in PRESETS {
+                self.preset_card(ui, p);
+                ui.add_space(10.0);
+            }
+        });
+    }
+
+    fn engine_card(&mut self, ui: &mut egui::Ui) {
+        card(Some(WARN)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Pasang mesin gambar dulu").size(15.5).strong());
+            let size = ENGINE.size as f64 / 1e6;
+            ui.label(
+                RichText::new(format!("stable-diffusion.cpp (Vulkan) menjalankan model di GPU. Cukup sekali, {size:.0} MB."))
+                    .weak(),
+            );
+            if download_progress(ui, self.engine.as_ref(), &self.base) {
+                return;
+            }
+            if ui.add(primary("Pasang mesin")).clicked() {
+                let st = Arc::new(Mutex::new(Download::default()));
+                self.engine = Some(st.clone());
+                jobs::install_engine(ui.ctx().clone(), self.base.clone(), st);
+            }
+        });
+    }
+
+    fn preset_card(&mut self, ui: &mut egui::Ui, p: &'static Preset) {
+        let is_installed = catalog::installed(&self.models, p);
+        let is_active = self.active.as_deref() == Some(p.id);
+        let dl = self.downloads.get(p.id).cloned();
+        let missing = catalog::missing_bytes(&self.models, p);
+        let can_delete = !is_active && !self.any_download() && !self.job.lock().unwrap().running;
+
+        card(is_active.then_some(ACCENT)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(p.name).size(15.5).strong());
+                if is_active {
+                    badge(ui, "AKTIF", ACCENT_SOFT);
+                }
+            });
+            ui.label(RichText::new(p.desc).weak());
+            ui.horizontal(|ui| {
+                let (color, text) = if is_installed {
+                    (OK, format!("Terpasang  ·  {:.1} GB", gb(catalog::total_bytes(p))))
+                } else {
+                    (Color32::GRAY, format!("Belum diunduh  ·  perlu {:.1} GB", gb(missing)))
+                };
+                dot(ui, color);
+                ui.label(RichText::new(text).small());
+            });
+            if download_progress(ui, dl.as_ref(), &self.models) {
+                return;
+            }
+            ui.horizontal(|ui| {
+                if !is_installed {
+                    let label = if catalog::has_partial(&self.models, p) { "Lanjutkan download" } else { "Download" };
+                    if ui.add(primary(&format!("{label}  ·  {:.1} GB", gb(missing)))).clicked() {
+                        let st = Arc::new(Mutex::new(Download::default()));
+                        self.downloads.insert(p.id, st.clone());
+                        jobs::download_preset(ui.ctx().clone(), self.models.clone(), p, st);
+                    }
+                    return;
+                }
+                if is_active {
+                    ui.label(RichText::new("Sedang dipakai").small().color(ACCENT_SOFT));
+                } else if ui.add(primary("Pakai model ini")).clicked() {
+                    self.set_active(p);
+                }
+                if !can_delete {
+                    return;
+                }
+                if self.confirm_delete == Some(p.id) {
+                    ui.label(RichText::new("Hapus file model?").small());
+                    let yes = egui::Button::new(RichText::new("Ya, hapus").color(Color32::WHITE)).fill(ERR.gamma_multiply(0.75));
+                    if ui.add(yes).clicked() {
+                        catalog::delete_preset(&self.models, p);
+                        self.confirm_delete = None;
+                        self.msg = format!("{} dihapus.", p.name);
+                    }
+                    if ui.button("Batal").clicked() {
+                        self.confirm_delete = None;
+                    }
+                } else if ui
+                    .button("Hapus")
+                    .on_hover_text("Hapus file model dari disk. File yang dipakai model lain tetap disimpan.")
+                    .clicked()
+                {
+                    self.confirm_delete = Some(p.id);
+                }
+            });
+        });
+    }
+
+    fn main_area(&mut self, ui: &mut egui::Ui) {
+        let active = self.active_preset();
+        let (running, status, step, started, result) = {
+            let g = self.job.lock().unwrap();
+            (g.running, g.status.clone(), g.step, g.started, g.result.clone())
+        };
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Buat gambar").heading());
+            if let Some(p) = active {
+                badge(ui, p.name, ACCENT_SOFT);
+            }
+        });
+        ui.add_space(2.0);
+
+        // Take Ctrl+Enter before the text box would turn it into a newline.
+        let submit = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        ui.add(
+            egui::TextEdit::multiline(&mut self.prompt)
+                .hint_text(active.map_or("Pilih model di panel kiri dulu.", |p| p.prompt_hint))
+                .desired_rows(4)
+                .desired_width(f32::INFINITY)
+                .margin(egui::Margin::same(10)),
+        );
+        ui.horizontal(|ui| {
+            ui.label("Ukuran");
+            for (i, (name, ratio, w, h)) in SIZES.iter().enumerate() {
+                let r = ui.selectable_label(self.size == i, format!("{name}  {ratio}"));
+                if r.on_hover_text(format!("{w} × {h} px")).clicked() {
+                    self.size = i;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Simpan ke");
+            let width = (ui.available_width() - 120.0).max(160.0);
+            ui.add(egui::TextEdit::singleline(&mut self.outdir).desired_width(width));
+            if ui.button("Buka folder").clicked() {
+                let _ = fs::create_dir_all(self.outdir.trim());
+                jobs::open(self.outdir.trim());
+            }
+        });
+        ui.add_space(4.0);
+
+        if running {
+            ui.horizontal(|ui| {
+                let secs = started.map_or(0.0, |t| t.elapsed().as_secs_f64());
+                let (frac, text) = match step {
+                    Some((a, b)) => (a as f32 / b as f32, format!("Langkah {a}/{b}  ·  {}", duration_text(secs))),
+                    None => (0.0, format!("Menyiapkan  ·  {}", duration_text(secs))),
+                };
+                let bar = egui::ProgressBar::new(frac).fill(ACCENT).text(text).desired_width(ui.available_width() - 90.0);
+                ui.add(bar);
+                if ui.button("Batal").clicked() {
+                    self.job.lock().unwrap().cancel();
+                }
+            });
+            ui.label(RichText::new(&status).small().weak());
+        } else {
+            let blocker = self.blocker(active);
+            ui.horizontal(|ui| {
+                let go = ui.add_enabled(blocker.is_none(), primary("Generate").min_size(vec2(150.0, 36.0)));
+                if let (Some(p), None, true) = (active, blocker, go.clicked() || submit) {
+                    self.preview = None; // dropping the handle frees the old texture
+                    let (_, _, w, h) = SIZES[self.size];
+                    let out = PathBuf::from(self.outdir.trim());
+                    jobs::generate(ui.ctx().clone(), self.base.clone(), p, self.prompt.clone(), (w, h), out, self.job.clone());
+                }
+                ui.label(RichText::new(blocker.unwrap_or("atau tekan Ctrl+Enter")).small().weak());
+            });
+        }
+
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(INPUT)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(12)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                if running {
+                    centered(ui, |ui| {
+                        ui.add(egui::Spinner::new().size(36.0).color(ACCENT_SOFT));
+                        ui.label(RichText::new("Sedang membuat gambar...").weak());
+                    });
+                    return;
+                }
+                match result {
+                    Some(Ok((path, took))) => self.result_view(ui, &path, took),
+                    Some(Err(e)) => centered(ui, |ui| {
+                        ui.label(RichText::new("Gagal membuat gambar").strong().color(ERR));
+                        ui.label(RichText::new(e).color(ERR));
+                    }),
+                    None => {
+                        let logo = egui::load::SizedTexture::new(self.logo.id(), vec2(56.0, 56.0));
+                        centered(ui, |ui| {
+                            ui.add(egui::Image::from_texture(logo).tint(Color32::from_white_alpha(90)));
+                            ui.label(RichText::new("Hasil gambar akan muncul di sini").size(16.0).weak());
+                            ui.label(RichText::new("Tulis prompt, pilih ukuran, lalu tekan Generate.").small().weak());
+                        });
+                    }
+                }
+            });
+    }
+
+    fn result_view(&mut self, ui: &mut egui::Ui, path: &Path, took: Duration) {
+        ui.horizontal(|ui| {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            ui.label(RichText::new(name).strong());
+            ui.label(RichText::new(format!("selesai dalam {}", duration_text(took.as_secs_f64()))).small().weak());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Salin path").clicked() {
+                    ui.ctx().copy_text(path.display().to_string());
+                    self.msg = "Path gambar disalin.".into();
+                }
+                if ui.button("Tampilkan di folder").clicked() {
+                    jobs::reveal(path);
+                }
+                if ui.button("Buka").clicked() {
+                    jobs::open(path);
+                }
+            });
+        });
+        if self.preview.as_ref().map(|(p, _)| p.as_path()) != Some(path) {
+            self.preview = load_texture(ui.ctx(), path).map(|t| (path.to_path_buf(), t));
+        }
+        match &self.preview {
+            Some((_, tex)) => {
+                let size = ui.available_size();
+                ui.vertical_centered(|ui| {
+                    let img = egui::Image::from_texture(egui::load::SizedTexture::from_handle(tex))
+                        .max_size(size)
+                        .corner_radius(8)
+                        .sense(egui::Sense::click());
+                    if ui.add(img).on_hover_text("Klik untuk membuka").clicked() {
+                        jobs::open(path);
+                    }
+                });
+            }
+            None => {
+                ui.label(RichText::new("Preview gagal dimuat (file tetap tersimpan).").color(ERR));
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.job.lock().unwrap().running || self.any_download() {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+        // First model a new user downloads becomes the active one, no extra click needed.
+        if self.active_preset().is_none() {
+            if let Some(p) = PRESETS.iter().find(|p| catalog::installed(&self.models, p)) {
+                self.set_active(p);
+            }
+        }
+        let bar = |y| egui::Frame::new().fill(SIDEBAR).inner_margin(egui::Margin::symmetric(16, y));
+        egui::Panel::top("top").frame(bar(10)).show(ui, |ui| self.top_bar(ui));
+        egui::Panel::bottom("status").frame(bar(6)).show(ui, |ui| self.status_bar(ui));
+        egui::Panel::left("models")
+            .resizable(true)
+            .default_size(390.0)
+            .frame(egui::Frame::new().fill(SIDEBAR).inner_margin(16))
+            .show(ui, |ui| self.sidebar(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG).inner_margin(20))
+            .show(ui, |ui| self.main_area(ui));
+    }
+}
+
+fn main() -> eframe::Result {
+    // Release builds have no console, so a panic would vanish silently: keep it in a log.
+    std::panic::set_hook(Box::new(|info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let dir = catalog::base_dir();
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(dir.join("image-models-crash.log"), format!("{info}\n\n{bt}"));
+    }));
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("embedded icon");
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Image Models")
+            .with_inner_size([1180.0, 800.0])
+            .with_min_inner_size([960.0, 640.0])
+            .with_icon(icon),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Image Models",
+        options,
+        Box::new(|cc| {
+            setup_style(&cc.egui_ctx);
+            Ok(Box::new(App::new(&cc.egui_ctx)))
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_texture_loads_from_png_path() {
+        let path = std::env::temp_dir().join("image-models-preview-test.png");
+        image::RgbaImage::new(3, 2).save(&path).unwrap();
+        let tex = load_texture(&egui::Context::default(), &path).expect("png should load");
+        assert_eq!(tex.resolution(), [3, 2]);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn embedded_icon_is_a_valid_png() {
+        assert!(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).is_ok());
+    }
+}

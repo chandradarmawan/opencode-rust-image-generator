@@ -1,0 +1,474 @@
+//! Background work: downloads, engine install, image generation, update check.
+//! Each job runs on its own thread and reports through a shared state the UI reads every frame.
+
+use crate::catalog::{self, ENGINE, FileSpec, Preset};
+use eframe::egui;
+use std::io::Read;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use std::{fs, thread};
+
+pub type Shared<T> = Arc<Mutex<T>>;
+
+const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW: no console flashes for child processes
+
+pub const REPO: &str = "chandradarmawan/opencode-rust-image-generator";
+
+fn kill(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .creation_flags(NO_WINDOW)
+        .status();
+}
+
+/// Open a file, folder or URL with its default program.
+pub fn open(target: impl AsRef<std::ffi::OsStr>) {
+    let _ = Command::new("explorer").arg(target).spawn();
+}
+
+pub fn reveal(path: &Path) {
+    let _ = Command::new("explorer").arg("/select,").arg(path).spawn();
+}
+
+// ---------------------------------------------------------------- downloads
+
+#[derive(Default)]
+pub struct Download {
+    pub file: Option<String>,
+    /// Bytes of the files already finished.
+    pub done: u64,
+    pub total: u64,
+    pub finished: bool,
+    pub error: Option<String>,
+    cancel: bool,
+    pid: Option<u32>,
+    sample: Option<(Instant, u64)>,
+    rate: f64,
+}
+
+impl Download {
+    pub fn running(&self) -> bool {
+        !self.finished && self.error.is_none()
+    }
+
+    /// Speed in bytes/s for `got` bytes so far; resampled once a second and smoothed.
+    pub fn speed(&mut self, got: u64) -> f64 {
+        let now = Instant::now();
+        match self.sample {
+            Some((t, b)) if now - t >= Duration::from_secs(1) => {
+                let r = got.saturating_sub(b) as f64 / (now - t).as_secs_f64();
+                self.rate = if self.rate == 0.0 { r } else { 0.7 * self.rate + 0.3 * r };
+                self.sample = Some((now, got));
+            }
+            None => self.sample = Some((now, got)),
+            _ => {}
+        }
+        self.rate
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancel = true;
+        if let Some(pid) = self.pid {
+            kill(pid);
+        }
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancel
+    }
+
+    /// Bytes downloaded so far, counting the `.part` of the file in progress (which lives in `dir`).
+    pub fn progress(&self, dir: &Path) -> u64 {
+        let part = self.file.as_ref().and_then(|f| fs::metadata(dir.join(format!("{f}.part"))).ok());
+        self.done + part.map_or(0, |m| m.len())
+    }
+}
+
+/// Download one file into `dir` through `<name>.part` (resumable), then check its size.
+fn fetch(dir: &Path, f: &FileSpec, st: &Shared<Download>) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let part = dir.join(format!("{}.part", f.name));
+    let part_len = || fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    st.lock().unwrap().file = Some(f.name.to_string());
+    if part_len() > f.size {
+        let _ = fs::remove_file(&part); // corrupt leftover: start over
+    }
+    let mut stalls = 0;
+    while part_len() != f.size {
+        let before = part_len();
+        // curl.exe ships with Windows; -C - resumes. A connection can get stuck on a slow CDN node
+        // (seen: 0.7 MB/s vs 9.5 MB/s on a fresh one), so drop it below 1 MB/s for 20 s and reconnect.
+        let mut child = Command::new("curl.exe")
+            .args(["-sfL", "-C", "-", "--speed-limit", "1048576", "--speed-time", "20", "-o"])
+            .arg(&part)
+            .arg(f.url)
+            .creation_flags(NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("curl.exe tidak bisa dijalankan: {e}"))?;
+        {
+            let mut s = st.lock().unwrap();
+            if s.cancel {
+                kill(child.id());
+            } else {
+                s.pid = Some(child.id());
+            }
+        }
+        let code = child.wait().ok().and_then(|s| s.code());
+        {
+            let mut s = st.lock().unwrap();
+            s.pid = None;
+            if s.cancel {
+                return Err("Download dibatalkan. Bagian yang sudah terunduh disimpan.".into());
+            }
+        }
+        if code == Some(0) {
+            break;
+        }
+        stalls = if part_len() > before { 0 } else { stalls + 1 };
+        if code != Some(28) || stalls >= 3 {
+            // 28 = the speed limit above; anything else is a real error.
+            return Err(format!("Download {} gagal. Cek koneksi internet, lalu coba lagi.", f.name));
+        }
+    }
+    if part_len() != f.size {
+        let _ = fs::remove_file(&part);
+        return Err(format!("{}: ukuran file tidak cocok, coba lagi.", f.name));
+    }
+    fs::rename(&part, dir.join(f.name)).map_err(|e| format!("{}: {e}", f.name))
+}
+
+fn finish(st: &Shared<Download>, result: Result<(), String>) {
+    let mut s = st.lock().unwrap();
+    match result {
+        Ok(()) => s.finished = true,
+        Err(e) => s.error = Some(e),
+    }
+}
+
+pub fn download_preset(ctx: egui::Context, models: PathBuf, p: &'static Preset, st: Shared<Download>) {
+    thread::spawn(move || {
+        let todo: Vec<FileSpec> = p.files.iter().copied().filter(|f| !catalog::file_ok(&models, f)).collect();
+        st.lock().unwrap().total = todo.iter().map(|f| f.size).sum();
+        let result = todo.iter().try_for_each(|f| {
+            fetch(&models, f, &st)?;
+            st.lock().unwrap().done += f.size;
+            Ok(())
+        });
+        finish(&st, result);
+        ctx.request_repaint();
+    });
+}
+
+/// Download the stable-diffusion.cpp zip and unpack it into `<base>/bin`.
+pub fn install_engine(ctx: egui::Context, base: PathBuf, st: Shared<Download>) {
+    thread::spawn(move || {
+        st.lock().unwrap().total = ENGINE.size;
+        let result = fetch(&base, &ENGINE, &st).and_then(|()| {
+            let zip = base.join(ENGINE.name);
+            let bin = base.join("bin");
+            fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+            // Windows' own tar (bsdtar) reads zip files.
+            let tar = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
+                .join("System32")
+                .join("tar.exe");
+            let ok = Command::new(tar)
+                .arg("-xf")
+                .arg(&zip)
+                .arg("-C")
+                .arg(&bin)
+                .creation_flags(NO_WINDOW)
+                .status()
+                .is_ok_and(|s| s.success());
+            let _ = fs::remove_file(&zip);
+            if ok && catalog::sd_cli(&base).exists() {
+                st.lock().unwrap().done = ENGINE.size;
+                Ok(())
+            } else {
+                Err("Gagal mengekstrak mesin gambar. Coba lagi.".into())
+            }
+        });
+        finish(&st, result);
+        ctx.request_repaint();
+    });
+}
+
+// ---------------------------------------------------------------- generation
+
+#[derive(Default)]
+pub struct Gen {
+    pub running: bool,
+    pub status: String,
+    pub step: Option<(u32, u32)>,
+    pub started: Option<Instant>,
+    pub result: Option<Result<(PathBuf, Duration), String>>,
+    last_error: Option<String>,
+    cancel: bool,
+    pid: Option<u32>,
+}
+
+impl Gen {
+    pub fn cancel(&mut self) {
+        self.cancel = true;
+        self.status = "Membatalkan...".into();
+        if let Some(pid) = self.pid {
+            kill(pid);
+        }
+    }
+}
+
+/// "  |=====>   | 6/8 - 3.61it/s" -> Some((6, 8))
+fn parse_step(line: &str) -> Option<(u32, u32)> {
+    if !(line.contains("it/s") || line.contains("s/it")) {
+        return None;
+    }
+    line.split_whitespace().find_map(|t| {
+        let (a, b) = t.split_once('/')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    })
+}
+
+/// 16 GB VRAM can't hold a chat model and an image model together; Ollama reloads on the next chat.
+fn unload_ollama() {
+    let Ok(out) = Command::new("ollama").arg("ps").creation_flags(NO_WINDOW).output() else {
+        return; // Ollama not installed: nothing to unload
+    };
+    for name in String::from_utf8_lossy(&out.stdout).lines().skip(1).filter_map(|l| l.split_whitespace().next()) {
+        let _ = Command::new("ollama").args(["stop", name]).creation_flags(NO_WINDOW).status();
+    }
+}
+
+/// Another sd-cli (from OpenCode / gen-image) is running: two at once fight over VRAM.
+// ponytail: check-then-start race is possible if both start in the same second; fine for one user.
+fn sd_busy() -> bool {
+    Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq sd-cli.exe", "/NH"])
+        .creation_flags(NO_WINDOW)
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("sd-cli.exe"))
+}
+
+fn pump(mut r: Box<dyn Read + Send>, st: Shared<Gen>, ctx: egui::Context) {
+    let mut buf = [0u8; 4096];
+    let mut line = String::new();
+    while let Ok(n) = r.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        for ch in String::from_utf8_lossy(&buf[..n]).chars() {
+            if ch != '\r' && ch != '\n' {
+                line.push(ch);
+                continue;
+            }
+            let t = line.trim();
+            if !t.is_empty() {
+                let mut g = st.lock().unwrap();
+                if let Some(s) = parse_step(t) {
+                    g.step = Some(s);
+                }
+                if t.contains("[E]") {
+                    g.last_error = Some(t.to_string());
+                }
+                if !g.cancel {
+                    g.status = t.chars().take(140).collect();
+                }
+                ctx.request_repaint();
+            }
+            line.clear();
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct WinTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    millis: u16,
+}
+
+unsafe extern "system" {
+    fn GetLocalTime(t: *mut WinTime);
+}
+
+/// Local time as "20261205-143346", the same format gen-image.cmd uses.
+fn local_stamp() -> String {
+    let mut t = WinTime::default();
+    // SAFETY: GetLocalTime only writes the SYSTEMTIME struct it is given.
+    unsafe { GetLocalTime(&mut t) };
+    format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second)
+}
+
+pub fn generate(
+    ctx: egui::Context,
+    base: PathBuf,
+    p: &'static Preset,
+    prompt: String,
+    (w, h): (u32, u32),
+    outdir: PathBuf,
+    st: Shared<Gen>,
+) {
+    let started = Instant::now();
+    *st.lock().unwrap() = Gen { running: true, started: Some(started), status: "Menyiapkan...".into(), ..Default::default() };
+    thread::spawn(move || {
+        let result = run_sd(&ctx, &base, p, &prompt, (w, h), &outdir, &st);
+        let mut g = st.lock().unwrap();
+        g.running = false;
+        g.pid = None;
+        // A cancelled run is not a failure: show nothing instead of an error.
+        g.result = (!g.cancel).then(|| result.map(|path| (path, started.elapsed())));
+        drop(g);
+        ctx.request_repaint();
+    });
+}
+
+fn run_sd(
+    ctx: &egui::Context,
+    base: &Path,
+    p: &Preset,
+    prompt: &str,
+    (w, h): (u32, u32),
+    outdir: &Path,
+    st: &Shared<Gen>,
+) -> Result<PathBuf, String> {
+    if sd_busy() {
+        return Err("Masih ada proses generate lain (OpenCode / terminal). Tunggu selesai lalu coba lagi.".into());
+    }
+    st.lock().unwrap().status = "Mengosongkan VRAM (unload model Ollama)...".into();
+    unload_ollama();
+    fs::create_dir_all(outdir).map_err(|e| format!("Folder output tidak bisa dibuat: {e}"))?;
+    let out = outdir.join(format!("img-{}.png", local_stamp()));
+    let mut child = Command::new(catalog::sd_cli(base))
+        .args(catalog::resolve_args(&base.join("models"), p))
+        .arg("-p")
+        .arg(format!("{}{}", prompt.trim(), p.prompt_suffix))
+        .args(["-W", &w.to_string(), "-H", &h.to_string(), "-s", "-1", "-o"])
+        .arg(&out)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("sd-cli.exe tidak bisa dijalankan: {e}"))?;
+    {
+        let mut g = st.lock().unwrap();
+        g.status = "Memuat model ke GPU...".into();
+        if g.cancel {
+            kill(child.id());
+        } else {
+            g.pid = Some(child.id());
+        }
+    }
+    let streams: Vec<Box<dyn Read + Send>> = [
+        child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+        child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let readers: Vec<_> = streams
+        .into_iter()
+        .map(|r| {
+            let (st, ctx) = (st.clone(), ctx.clone());
+            thread::spawn(move || pump(r, st, ctx))
+        })
+        .collect();
+    let ok = child.wait().is_ok_and(|s| s.success());
+    for r in readers {
+        let _ = r.join();
+    }
+    let g = st.lock().unwrap();
+    if g.cancel {
+        let _ = fs::remove_file(&out);
+        return Err("Dibatalkan.".into());
+    }
+    if ok && out.exists() {
+        Ok(out)
+    } else {
+        Err(g.last_error.clone().unwrap_or_else(|| format!("Gagal: {}", g.status)))
+    }
+}
+
+// ---------------------------------------------------------------- update check
+
+#[derive(Clone, PartialEq)]
+pub enum Update {
+    Checking,
+    Latest,
+    Available(String),
+    Unknown,
+}
+
+pub fn check_update(ctx: egui::Context, st: Shared<Update>) {
+    thread::spawn(move || {
+        let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+        let out = Command::new("curl.exe")
+            .args(["-sfL", "--max-time", "15", "-H", "Accept: application/vnd.github+json", &url])
+            .creation_flags(NO_WINDOW)
+            .output();
+        let tag = out
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| json_str(&String::from_utf8_lossy(&o.stdout), "tag_name"));
+        *st.lock().unwrap() = match tag {
+            Some(t) if is_newer(&t, env!("CARGO_PKG_VERSION")) => Update::Available(t),
+            Some(_) => Update::Latest,
+            None => Update::Unknown, // offline, rate-limited, or no release yet
+        };
+        ctx.request_repaint();
+    });
+}
+
+// ponytail: one string field from a known API response does not need a JSON parser.
+fn json_str(json: &str, key: &str) -> Option<String> {
+    let key = format!("\"{key}\"");
+    let rest = &json[json.find(&key)? + key.len()..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    Some(rest[..rest.find('"')?].to_string())
+}
+
+fn version(s: &str) -> Option<(u32, u32, u32)> {
+    let mut it = s.trim().trim_start_matches('v').split(['.', '-']).map(|n| n.parse::<u32>().ok());
+    Some((it.next()??, it.next()??, it.next()??))
+}
+
+pub fn is_newer(tag: &str, current: &str) -> bool {
+    matches!((version(tag), version(current)), (Some(a), Some(b)) if a > b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_progress_is_parsed() {
+        assert_eq!(parse_step("  |=====>      | 6/8 - 3.61it/s - ETA 00:02"), Some((6, 8)));
+        assert_eq!(parse_step("  |===>   | 12/28 - 1.20s/it"), Some((12, 28)));
+        assert_eq!(parse_step("[I] loading 1/3 tensors"), None);
+    }
+
+    #[test]
+    fn release_tag_is_read_and_compared() {
+        let body = r#"{"url":"x","tag_name" : "v1.2.0","name":"v1.2.0 \"Spring\""}"#;
+        assert_eq!(json_str(body, "tag_name").as_deref(), Some("v1.2.0"));
+        assert_eq!(json_str(body, "missing"), None);
+        assert!(is_newer("v1.2.0", "1.0.0"));
+        assert!(is_newer("v1.10.0", "1.9.3"));
+        assert!(!is_newer("v1.0.0", "1.0.0"));
+        assert!(!is_newer("v0.9.9", "1.0.0"));
+        assert!(!is_newer("nightly", "1.0.0"));
+    }
+
+    #[test]
+    fn local_stamp_looks_like_a_date() {
+        let s = local_stamp();
+        assert_eq!(s.len(), 15, "{s}");
+        assert!(s.starts_with("20") && s.as_bytes()[8] == b'-', "{s}");
+    }
+}

@@ -1,0 +1,40 @@
+name: Release
+
+# Push a tag like v1.0.0 to build the Windows app and publish it as a GitHub release.
+# The app compares its own version with the latest release tag to show "Update tersedia".
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # create the release; uses the workflow's own GITHUB_TOKEN, no stored secrets
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Tag must match the version in Cargo.toml
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version" }
+
+      - name: Update Rust
+        run: rustup update stable --no-self-update
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = "ImageModels-$env:GITHUB_REF_NAME-windows-x64.exe"
+          Copy-Item target/release/image-models.exe $exe
+          gh release create $env:GITHUB_REF_NAME $exe --title "Image Models $env:GITHUB_REF_NAME" --generate-notes
