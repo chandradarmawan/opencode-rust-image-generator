@@ -15,6 +15,8 @@ pub struct Preset {
     pub name: &'static str,
     pub desc: &'static str,
     pub prompt_hint: &'static str,
+    /// How Claude should write prompts for this model ("Perbaiki prompt").
+    pub prompt_guide: &'static str,
     pub files: &'static [FileSpec],
     /// sd-cli arguments; "@name" means a file in the models folder.
     pub args: &'static [&'static str],
@@ -42,6 +44,11 @@ pub const PRESETS: &[Preset] = &[
         name: "Z-Image Turbo",
         desc: "Realistis / foto. 8 langkah (~18 detik).",
         prompt_hint: "Contoh: a cozy wooden cabin in snowy mountains at dusk, warm window light, cinematic photo",
+        prompt_guide: "It is photorealistic and understands natural English sentences. Write 40-90 words: the main \
+            subject first with concrete details (appearance, clothing, pose, expression), then the setting, lighting \
+            (time of day, light quality and direction), composition and camera (shot size, angle, lens, depth of \
+            field), style (photo, film, illustration) and mood. Be specific and visual; avoid empty words like \
+            beautiful or stunning.",
         files: &[
             FileSpec {
                 name: "z_image_turbo-Q8_0.gguf",
@@ -68,6 +75,10 @@ pub const PRESETS: &[Preset] = &[
         name: "FLUX.2 Klein 4B",
         desc: "Paling cepat (~9 detik). Serba bisa, patuh prompt, bisa menulis teks di gambar.",
         prompt_hint: "Contoh: a neon sign that reads OPEN LATE on a rainy street at night, reflections, photo",
+        prompt_guide: "It follows natural English closely and can render text. Write 40-90 words: the main subject \
+            first with concrete details, then the setting, lighting, composition and camera, style and mood. If the \
+            image should contain words, put the exact words in single quotes and say where and in what lettering \
+            they appear. Be specific and visual; avoid empty words like beautiful or stunning.",
         files: &[
             FileSpec {
                 name: "flux-2-klein-4b-Q8_0.gguf",
@@ -94,6 +105,11 @@ pub const PRESETS: &[Preset] = &[
         name: "Animagine XL 4.0",
         desc: "Gaya anime (SDXL). Prompt paling bagus pakai tag. 28 langkah (~17 detik).",
         prompt_hint: "Contoh: 1girl, solo, long silver hair, school uniform, cherry blossoms, smile, looking at viewer",
+        prompt_guide: "It is an SDXL anime model trained on Danbooru tags. Write 15-35 comma-separated lowercase \
+            Danbooru tags in this order: subject count (1girl, 1boy, 2girls, no humans), character and series if \
+            any, appearance (hair, eyes, clothes), expression, pose or action, background and setting, lighting, \
+            framing (upper body, full body, from above). Do not add quality tags like masterpiece or best quality; \
+            they are added automatically.",
         files: &[
             FileSpec {
                 name: "animagine-xl-4.0-opt.safetensors",

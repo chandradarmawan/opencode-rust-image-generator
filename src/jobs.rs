@@ -395,6 +395,109 @@ fn run_sd(
     }
 }
 
+// ---------------------------------------------------------------- prompt enhancer
+
+/// Sonnet: ~3.3 s and noticeably richer prompts than Haiku (~2.5 s).
+const ENHANCE_MODEL: &str = "sonnet";
+
+#[derive(Default)]
+pub struct Enhance {
+    pub running: bool,
+    pub result: Option<Result<String, String>>,
+    cancel: bool,
+    pid: Option<u32>,
+}
+
+impl Enhance {
+    pub fn cancel(&mut self) {
+        self.cancel = true;
+        if let Some(pid) = self.pid {
+            kill(pid);
+        }
+    }
+}
+
+fn system_prompt(p: &Preset, (w, h): (u32, u32)) -> String {
+    let frame = match w.cmp(&h) {
+        std::cmp::Ordering::Equal => "square",
+        std::cmp::Ordering::Less => "portrait",
+        std::cmp::Ordering::Greater => "landscape",
+    };
+    format!(
+        "You write prompts for {name}, a text-to-image model that runs locally. {guide}\n\
+         The image will be {w}x{h} pixels ({frame}); compose for that frame.\n\
+         The user gives an idea or a rough prompt, in any language. Keep every subject, detail and constraint they \
+         gave and only add what makes the picture clearer. If it is already a good prompt, improve it lightly.\n\
+         Output only the prompt, on one line: no quotes around it, no markdown, no explanation.",
+        name = p.name,
+        guide = p.prompt_guide,
+    )
+}
+
+/// One line, no wrapping quotes; double quotes become single so the prompt also works in gen-image.cmd.
+fn clean_prompt(s: &str) -> String {
+    let line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let unwrapped = ['"', '`'].iter().fold(line.as_str(), |l, &q| {
+        l.strip_prefix(q).and_then(|l| l.strip_suffix(q)).unwrap_or(l)
+    });
+    unwrapped.replace('"', "'").trim().to_string()
+}
+
+/// Ask Claude Code (`claude -p`, the user's own login) to rewrite `idea` into a prompt for `p`.
+pub fn enhance(ctx: egui::Context, p: &'static Preset, idea: String, size: (u32, u32), st: Shared<Enhance>) {
+    *st.lock().unwrap() = Enhance { running: true, ..Default::default() };
+    thread::spawn(move || {
+        let result = run_claude(&system_prompt(p, size), &idea, &st);
+        let mut s = st.lock().unwrap();
+        s.running = false;
+        s.pid = None;
+        s.result = (!s.cancel).then_some(result);
+        drop(s);
+        ctx.request_repaint();
+    });
+}
+
+fn run_claude(system: &str, idea: &str, st: &Shared<Enhance>) -> Result<String, String> {
+    use std::io::Write;
+    // No tools, no MCP servers, no user/project settings (so no hooks or plugins), no saved session,
+    // and a neutral working folder so no project CLAUDE.md leaks in. The idea goes through stdin,
+    // so text starting with "-" is never read as an option.
+    let mut child = Command::new("claude")
+        .args(["-p", "--model", ENHANCE_MODEL, "--tools", "", "--strict-mcp-config", "--setting-sources", ""])
+        .args(["--no-session-persistence", "--system-prompt", system])
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(NO_WINDOW)
+        .spawn()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                "Claude Code tidak ditemukan. Pasang dari claude.com/claude-code lalu login sekali di terminal.".to_string()
+            }
+            _ => format!("Claude Code tidak bisa dijalankan: {e}"),
+        })?;
+    {
+        let mut s = st.lock().unwrap();
+        if s.cancel {
+            kill(child.id());
+        } else {
+            s.pid = Some(child.id());
+        }
+    }
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(idea.as_bytes()); // dropping stdin closes it, so claude starts
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let text = clean_prompt(&String::from_utf8_lossy(&out.stdout));
+    if !out.status.success() || text.is_empty() {
+        let why = String::from_utf8_lossy(&out.stderr).trim().lines().next().unwrap_or_default().to_string();
+        let why = if why.is_empty() { text } else { why };
+        return Err(format!("Claude gagal: {}", why.chars().take(200).collect::<String>()));
+    }
+    Ok(text)
+}
+
 // ---------------------------------------------------------------- update check
 
 #[derive(Clone, PartialEq)]
@@ -463,6 +566,14 @@ mod tests {
         assert!(!is_newer("v1.0.0", "1.0.0"));
         assert!(!is_newer("v0.9.9", "1.0.0"));
         assert!(!is_newer("nightly", "1.0.0"));
+    }
+
+    #[test]
+    fn enhanced_prompt_is_cleaned_and_system_prompt_fits_the_model() {
+        assert_eq!(clean_prompt("\"a cat\nsleeping,  sign reads \"HI\"\"\n"), "a cat sleeping, sign reads 'HI'");
+        assert_eq!(clean_prompt("`1girl, solo`"), "1girl, solo");
+        let anime = system_prompt(catalog::find("animagine").unwrap(), (832, 1216));
+        assert!(anime.contains("Animagine XL 4.0") && anime.contains("Danbooru") && anime.contains("832x1216 pixels (portrait)"));
     }
 
     #[test]

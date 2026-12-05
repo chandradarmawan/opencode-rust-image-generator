@@ -8,6 +8,9 @@ A small Windows desktop app (Rust + egui) to run local image models with
 
 - **Manage models:** download (resumable, with speed and time left), switch, delete.
 - **Generate:** prompt, size, output folder, live step progress, cancel, in-app preview.
+- **Better prompts:** "Perbaiki prompt dengan Claude" turns a rough idea, in any language, into a
+  detailed prompt written for the active model (sentences for Z-Image and FLUX, Danbooru tags for Animagine).
+  Needs [Claude Code](https://claude.com/claude-code), logged in once; it runs `claude -p` with no tools.
 - **OpenCode:** the active model is also used by `gen-image.cmd`, so the agent can make images too.
 - **One-click engine install:** the app downloads the stable-diffusion.cpp Vulkan build for you.
 - **Update check:** the app tells you when a newer release is out.

@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 # OpenGL (glow) instead of the default wgpu: wgpu panics when VRAM runs out,
 # which happens while sd-cli and a chat model fill the GPU.
-eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "accesskit", "clipboard"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 [build-dependencies]

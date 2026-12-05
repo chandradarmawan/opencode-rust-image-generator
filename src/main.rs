@@ -8,7 +8,7 @@ mod jobs;
 
 use catalog::{ENGINE, PRESETS, Preset, SIZES, gb};
 use eframe::egui::{self, Color32, RichText, Stroke, vec2};
-use jobs::{Download, Gen, Shared, Update};
+use jobs::{Download, Enhance, Gen, Shared, Update};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -147,6 +147,10 @@ struct App {
     engine: Option<Shared<Download>>,
     job: Shared<Gen>,
     update: Shared<Update>,
+    enhance: Shared<Enhance>,
+    /// The prompt before Claude rewrote it, for "Kembalikan".
+    prompt_before: Option<String>,
+    enhance_error: Option<String>,
     prompt: String,
     size: usize,
     outdir: String,
@@ -171,6 +175,9 @@ impl App {
             engine: None,
             job: Arc::default(),
             update,
+            enhance: Arc::default(),
+            prompt_before: None,
+            enhance_error: None,
             prompt: String::new(),
             size: 0,
             preview: None,
@@ -221,6 +228,7 @@ impl App {
             None => Some("Pilih model di panel kiri."),
             Some(p) if !catalog::installed(&self.models, p) => Some("Model aktif belum terunduh lengkap."),
             _ if self.prompt.trim().is_empty() => Some("Tulis prompt dulu."),
+            _ if self.enhance.lock().unwrap().running => Some("Tunggu Claude selesai menulis prompt."),
             _ => None,
         }
     }
@@ -402,6 +410,7 @@ impl App {
                 .desired_width(f32::INFINITY)
                 .margin(egui::Margin::same(10)),
         );
+        self.enhance_row(ui, active);
         ui.horizontal(|ui| {
             ui.label("Ukuran");
             for (i, (name, ratio, w, h)) in SIZES.iter().enumerate() {
@@ -481,6 +490,53 @@ impl App {
                     }
                 }
             });
+    }
+
+    /// "Perbaiki prompt": Claude Code rewrites the idea into a prompt that suits the active model.
+    fn enhance_row(&mut self, ui: &mut egui::Ui, active: Option<&'static Preset>) {
+        let (running, result) = {
+            let mut e = self.enhance.lock().unwrap();
+            (e.running, e.result.take())
+        };
+        match result {
+            Some(Ok(text)) => {
+                self.prompt_before = Some(std::mem::replace(&mut self.prompt, text));
+                self.enhance_error = None;
+            }
+            Some(Err(e)) => self.enhance_error = Some(e),
+            None => {}
+        }
+        ui.horizontal(|ui| {
+            if running {
+                ui.add(egui::Spinner::new().color(ACCENT_SOFT));
+                ui.label(RichText::new("Claude sedang menyusun prompt...").small().weak());
+                if ui.button("Batal").clicked() {
+                    self.enhance.lock().unwrap().cancel();
+                }
+                return;
+            }
+            let can = active.is_some() && !self.prompt.trim().is_empty();
+            let btn = ui
+                .add_enabled(can, egui::Button::new("Perbaiki prompt dengan Claude"))
+                .on_hover_text(
+                    "Claude menulis ulang ide kamu (boleh bahasa Indonesia) jadi prompt detail \
+                     yang cocok untuk model aktif. Butuh Claude Code yang sudah login.",
+                )
+                .on_disabled_hover_text("Tulis ide atau prompt dulu.");
+            if let (true, Some(p)) = (btn.clicked(), active) {
+                let (_, _, w, h) = SIZES[self.size];
+                self.enhance_error = None;
+                jobs::enhance(ui.ctx().clone(), p, self.prompt.clone(), (w, h), self.enhance.clone());
+            }
+            if self.prompt_before.is_some()
+                && ui.button("Kembalikan").on_hover_text("Pakai lagi prompt sebelum diperbaiki").clicked()
+            {
+                self.prompt = self.prompt_before.take().unwrap_or_default();
+            }
+            if let Some(e) = &self.enhance_error {
+                ui.label(RichText::new(e).small().color(ERR));
+            }
+        });
     }
 
     fn result_view(&mut self, ui: &mut egui::Ui, path: &Path, took: Duration) {
